@@ -2,7 +2,7 @@
  * minibox - 用 C 寫的迷你 container runtime。
  *
  * 用法：
- *   minibox run [--hostname NAME] [--rootfs DIR]
+ *   minibox run [--hostname NAME] [--rootfs DIR [--layer DIR]...]
  *               [--memory SIZE] [--cpus N] [--pids N] <command> [args...]
  */
 #include "container.h"
@@ -32,11 +32,18 @@ static void usage(FILE *out)
 		" (default: " DEFAULT_HOSTNAME ")\n"
 		"  -r, --rootfs DIR      use DIR as the container's root"
 		" filesystem\n"
+		"  -l, --layer DIR       add DIR as a read-only layer on top of"
+		" the rootfs\n"
+		"                        (repeatable; later layers are on top)\n"
 		"  -m, --memory SIZE     memory limit, e.g. 64m or 1g"
 		" (swap disabled)\n"
 		"  -c, --cpus N          CPU limit, e.g. 0.5 for half a CPU\n"
 		"  -p, --pids N          maximum number of processes\n"
 		"  -h, --help            show this help\n"
+		"\n"
+		"With --rootfs, the container writes to a temporary overlayfs\n"
+		"layer that is deleted when it exits; the rootfs and layers are\n"
+		"never modified.\n"
 		"\n"
 		"When not started as root, minibox also creates a user namespace\n"
 		"and maps your user to root inside the container (rootless mode).\n"
@@ -46,23 +53,27 @@ static void usage(FILE *out)
 }
 
 /*
- * 把 --rootfs 轉成絕對路徑並確認它是目錄。子行程會先 chdir 再
- * pivot_root，所以這裡一定要給絕對路徑。
+ * 把 --rootfs / --layer 轉成絕對路徑並確認它是目錄。子行程會在別的目錄
+ * 掛載 overlay、再 pivot_root，所以這裡一定要給絕對路徑。
  */
-static const char *resolve_rootfs(const char *arg)
+static const char *resolve_dir(const char *what, const char *arg)
 {
-	static char resolved[PATH_MAX];
+	char resolved[PATH_MAX];
 	struct stat st;
+	char *copy;
 
 	if (!realpath(arg, resolved)) {
-		log_errno("rootfs \"%s\"", arg);
+		log_errno("%s \"%s\"", what, arg);
 		return NULL;
 	}
 	if (stat(resolved, &st) < 0 || !S_ISDIR(st.st_mode)) {
-		log_error("rootfs \"%s\" is not a directory", arg);
+		log_error("%s \"%s\" is not a directory", what, arg);
 		return NULL;
 	}
-	return resolved;
+	copy = strdup(resolved);
+	if (!copy)
+		log_errno("strdup");
+	return copy;
 }
 
 /* 解析記憶體大小："64m"、"1g"、"512k" 或純數字（位元組）。以 1024 為單位。 */
@@ -138,6 +149,7 @@ static int cmd_run(int argc, char **argv)
 	static const struct option long_opts[] = {
 		{ "hostname", required_argument, NULL, 'n' },
 		{ "rootfs",   required_argument, NULL, 'r' },
+		{ "layer",    required_argument, NULL, 'l' },
 		{ "memory",   required_argument, NULL, 'm' },
 		{ "cpus",     required_argument, NULL, 'c' },
 		{ "pids",     required_argument, NULL, 'p' },
@@ -149,11 +161,12 @@ static int cmd_run(int argc, char **argv)
 		.rootless = (geteuid() != 0),
 	};
 	const char *rootfs_arg = NULL;
-	int opt;
+	const char *layer_args[CONTAINER_MAX_LAYERS];
+	int opt, i;
 
 	/* 開頭的 "+"：遇到第一個非選項參數就停止解析，
 	 * 所以 `minibox run ls -l` 裡的 "-l" 是給 ls 的，不是給 minibox。 */
-	while ((opt = getopt_long(argc, argv, "+n:r:m:c:p:h", long_opts,
+	while ((opt = getopt_long(argc, argv, "+n:r:l:m:c:p:h", long_opts,
 				  NULL)) != -1) {
 		switch (opt) {
 		case 'n':
@@ -161,6 +174,14 @@ static int cmd_run(int argc, char **argv)
 			break;
 		case 'r':
 			rootfs_arg = optarg;
+			break;
+		case 'l':
+			if (cfg.nlayers >= CONTAINER_MAX_LAYERS) {
+				log_error("too many --layer options (max %d)",
+					  CONTAINER_MAX_LAYERS);
+				return 2;
+			}
+			layer_args[cfg.nlayers++] = optarg;
 			break;
 		case 'm':
 			if (parse_size(optarg, &cfg.limits.memory_bytes) < 0) {
@@ -199,9 +220,19 @@ static int cmd_run(int argc, char **argv)
 	}
 	cfg.argv = &argv[optind];
 
+	if (cfg.nlayers > 0 && !rootfs_arg) {
+		log_error("run: --layer requires --rootfs");
+		return 2;
+	}
+
 	if (rootfs_arg) {
-		cfg.rootfs = resolve_rootfs(rootfs_arg);
+		cfg.rootfs = resolve_dir("rootfs", rootfs_arg);
 		if (!cfg.rootfs)
+			return MINIBOX_EXIT_FAILURE;
+	}
+	for (i = 0; i < cfg.nlayers; i++) {
+		cfg.layers[i] = resolve_dir("layer", layer_args[i]);
+		if (!cfg.layers[i])
 			return MINIBOX_EXIT_FAILURE;
 	}
 

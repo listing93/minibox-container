@@ -2,6 +2,7 @@
 #define MINIBOX_UTIL_H
 
 #include <stddef.h>
+#include <sys/types.h>
 
 /* 在 stderr 印出 "minibox: <訊息>"。 */
 void log_error(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
@@ -22,5 +23,20 @@ int write_file(const char *path, const char *content);
  * 並設定 errno。
  */
 int read_file(const char *path, char *buf, size_t size);
+
+/* 產生 len 個十六進位字元的隨機字串（buf 至少要有 len + 1 個位元組）。 */
+int random_id(char *buf, size_t len);
+
+/* 和 mkdir -p 一樣：建立目錄，以及路徑上所有還不存在的上層目錄。 */
+int mkdir_p(const char *path, mode_t mode);
+
+/*
+ * 和 rm -rf 一樣刪除整個目錄樹，但：
+ *   - 不會跟著 symlink 走，只刪除 symlink 本身
+ *   - 遇到沒有權限的目錄（例如 overlayfs 的 work/work，權限是 000）
+ *     會先把權限改成 0700 再進去
+ * 全部刪除成功回傳 0，否則回傳 -1。
+ */
+int remove_tree(const char *path);
 
 #endif /* MINIBOX_UTIL_H */
