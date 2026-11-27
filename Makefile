@@ -30,6 +30,7 @@ $(BUILD_DIR):
 test: $(BIN)
 	bash tests/test_m1.sh $(BIN)
 	bash tests/test_m2.sh $(BIN) $(ROOTFS)
+	bash tests/test_m3.sh $(BIN) $(ROOTFS)
 
 # 下載 Alpine minirootfs 給 --rootfs 使用（已存在就略過）
 rootfs:

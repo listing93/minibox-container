@@ -59,3 +59,37 @@ int write_file(const char *path, const char *content)
 	}
 	return close(fd);
 }
+
+int read_file(const char *path, char *buf, size_t size)
+{
+	size_t total = 0;
+	ssize_t n;
+	int fd, saved_errno;
+
+	if (size == 0) {
+		errno = EINVAL;
+		return -1;
+	}
+
+	fd = open(path, O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return -1;
+
+	while (total < size - 1) {
+		n = read(fd, buf + total, size - 1 - total);
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			saved_errno = errno;
+			close(fd);
+			errno = saved_errno;
+			return -1;
+		}
+		if (n == 0)
+			break;
+		total += (size_t)n;
+	}
+	buf[total] = '\0';
+	close(fd);
+	return (int)total;
+}
