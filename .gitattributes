@@ -1,0 +1,2 @@
+# 在 Windows 上開發、在 Linux 上編譯：一律使用 LF 換行。
+* text=auto eol=lf
