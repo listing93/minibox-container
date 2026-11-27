@@ -19,11 +19,11 @@
  *
  * rootless 模式不能寫系統的 cgroup，只能用 systemd 委派給使用者的子樹
  * （systemd-run --user --scope -p Delegate=yes）。minibox 一開始就待在
- * 那個 scope 裡，因為規則 2，要先把自己移到 <scope>/supervisor 這個葉節點，
- * scope 才能開啟 controller，容器再放進 <scope>/<pid>：
+ * 那個 scope 裡，因為規則 2，要先把 scope 裡的行程移到 <scope>/supervisor
+ * 這個葉節點，scope 才能開啟 controller，容器再放進 <scope>/<pid>：
  *
  *   <scope>/                 subtree_control: +memory +pids
- *   ├── supervisor/          minibox 自己
+ *   ├── supervisor/          minibox 自己（run -d 時還有前景的 minibox）
  *   └── <pid>/               容器（memory.max、pids.max ...）
  */
 #include "cgroup.h"
@@ -182,9 +182,33 @@ static int prepare_root(const struct cgroup_limits *limits, char *parent)
 	return enable_controllers(parent, limits);
 }
 
+/* 把 from 裡的所有行程移到 to。途中結束的行程（ESRCH）直接略過。 */
+static int move_procs(const char *from, const char *to)
+{
+	char path[PATH_MAX], buf[4096], *line, *save;
+
+	if (cg_path(path, from, "cgroup.procs") < 0)
+		return -1;
+	if (read_file(path, buf, sizeof(buf)) < 0) {
+		log_errno("read %s", path);
+		return -1;
+	}
+	if (cg_path(path, to, "cgroup.procs") < 0)
+		return -1;
+
+	for (line = strtok_r(buf, "\n", &save); line;
+	     line = strtok_r(NULL, "\n", &save)) {
+		if (write_file(path, line) < 0 && errno != ESRCH) {
+			log_errno("move process %s to %s", line, to);
+			return -1;
+		}
+	}
+	return 0;
+}
+
 static int prepare_rootless(const struct cgroup_limits *limits, char *parent)
 {
-	char path[PATH_MAX], pid[32];
+	char path[PATH_MAX];
 
 	if (own_cgroup(parent) < 0)
 		return -1;
@@ -201,11 +225,13 @@ static int prepare_rootless(const struct cgroup_limits *limits, char *parent)
 		return -1;
 	}
 
-	/* 把 minibox 自己移到葉節點，父 cgroup 才能開啟 controller（規則 2）。 */
-	if (cg_path(path, parent, "supervisor") < 0 || ensure_dir(path) < 0)
-		return -1;
-	snprintf(pid, sizeof(pid), "%d", (int)getpid());
-	if (cg_write(path, "cgroup.procs", pid) < 0)
+	/*
+	 * 把 scope 裡的行程都移到葉節點，父 cgroup 才能開啟 controller
+	 * （規則 2）。通常只有 minibox 自己；run -d 時還有等著印出容器 ID 的
+	 * 前景 minibox（見 main.c）。
+	 */
+	if (cg_path(path, parent, "supervisor") < 0 || ensure_dir(path) < 0 ||
+	    move_procs(parent, path) < 0)
 		return -1;
 
 	return enable_controllers(parent, limits);
@@ -278,6 +304,27 @@ int cgroup_attach(const char *parent, pid_t pid,
 		return -1;
 	}
 	return 0;
+}
+
+int cgroup_join(const char *path, bool rootless)
+{
+	char pid[32];
+
+	snprintf(pid, sizeof(pid), "%d", (int)getpid());
+	if (cg_write(path, "cgroup.procs", pid) == 0)
+		return 0;
+
+	/*
+	 * 移動行程需要「來源和目的地共同的上層 cgroup」的寫入權限。rootless
+	 * 時一般的 shell 在 session scope 裡，和容器所在的 scope 共同的上層
+	 * 是 user-<uid>.slice，屬於 root，所以要從 systemd 委派的 scope 執行。
+	 */
+	if (rootless && (errno == EACCES || errno == EPERM))
+		log_error("hint: in rootless mode, exec into a container with "
+			  "resource limits must also run in a delegated cgroup:\n"
+			  "  systemd-run --user --scope -p Delegate=yes "
+			  "minibox exec ...");
+	return -1;
 }
 
 bool cgroup_oom_killed(const char *path)

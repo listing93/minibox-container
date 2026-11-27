@@ -20,7 +20,6 @@
  * work/ 是 overlayfs 自己用的暫存區，必須和 upper 在同一個檔案系統上。
  */
 #include "overlay.h"
-#include "state.h"
 #include "util.h"
 
 #include <errno.h>
@@ -103,44 +102,22 @@ static int sub_path(char *out, const char *dir, const char *name)
 }
 
 int overlay_create(const char *rootfs, const char *const *layers, int nlayers,
-		   bool rootless, const char *id, struct overlay *ov)
+		   bool rootless, const char *dir, struct overlay *ov)
 {
-	char base[PATH_MAX], containers[PATH_MAX];
-	char upper[PATH_MAX], work[PATH_MAX];
-
-	if (state_dir(rootless, base) < 0 ||
-	    sub_path(containers, base, "containers") < 0 ||
-	    sub_path(ov->dir, containers, id) < 0 ||
-	    sub_path(upper, ov->dir, "upper") < 0 ||
-	    sub_path(work, ov->dir, "work") < 0 ||
-	    sub_path(ov->merged, ov->dir, "merged") < 0)
+	/* 失敗時不用自己清理：整個容器目錄會由呼叫者刪除（見 container.c） */
+	if (sub_path(ov->upper, dir, "upper") < 0 ||
+	    sub_path(ov->work, dir, "work") < 0 ||
+	    sub_path(ov->merged, dir, "merged") < 0)
 		return -1;
 
-	/* 0700：容器寫入的內容只有自己（或 root）看得到 */
-	if (mkdir_p(containers, 0700) < 0) {
-		log_errno("create state directory %s", containers);
-		return -1;
-	}
-	/* 這裡不接受 EEXIST：同一個 ID 的目錄已經存在代表有問題 */
-	if (mkdir(ov->dir, 0700) < 0) {
-		log_errno("mkdir %s", ov->dir);
-		return -1;
-	}
-
-	if (mkdir(upper, 0755) < 0 || mkdir(work, 0755) < 0 ||
+	if (mkdir(ov->upper, 0755) < 0 || mkdir(ov->work, 0755) < 0 ||
 	    mkdir(ov->merged, 0755) < 0) {
-		log_errno("create overlay directories in %s", ov->dir);
-		goto fail;
+		log_errno("create overlay directories in %s", dir);
+		return -1;
 	}
 
-	if (build_options(ov, rootfs, layers, nlayers, upper, work,
-			  rootless) < 0)
-		goto fail;
-	return 0;
-
-fail:
-	remove_tree(ov->dir);
-	return -1;
+	return build_options(ov, rootfs, layers, nlayers, ov->upper, ov->work,
+			     rootless);
 }
 
 int overlay_mount(const struct overlay *ov)
@@ -157,6 +134,12 @@ int overlay_mount(const struct overlay *ov)
 
 void overlay_destroy(const struct overlay *ov)
 {
-	if (remove_tree(ov->dir) < 0)
-		log_errno("warning: could not fully remove %s", ov->dir);
+	const char *const dirs[] = { ov->upper, ov->work, ov->merged };
+	size_t i;
+
+	for (i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++) {
+		if (remove_tree(dirs[i]) < 0)
+			log_errno("warning: could not fully remove %s",
+				  dirs[i]);
+	}
 }

@@ -461,3 +461,25 @@ void network_release(const struct network *net)
 	if (net->mode == NET_BRIDGE && net->lease[0] && unlink(net->lease) < 0)
 		log_errno("warning: could not release IP lease %s", net->lease);
 }
+
+void network_release_stale(bool rootless, const char *ip, const char *id)
+{
+	char base[PATH_MAX], path[PATH_MAX], buf[64];
+	struct in_addr addr;
+	const char *owner;
+	int n;
+
+	/* ip 來自紀錄檔，確認它真的是一個 IP，才不會組出奇怪的路徑 */
+	if (inet_pton(AF_INET, ip, &addr) != 1 || state_dir(rootless, base) < 0)
+		return;
+	n = snprintf(path, sizeof(path), "%s/network/leases/%s", base, ip);
+	if (n < 0 || n >= (int)sizeof(path) ||
+	    read_file(path, buf, sizeof(buf)) < 0)
+		return;
+
+	/* 內容是 "<PID> <容器 ID>"：只刪除還屬於這個容器的紀錄 */
+	owner = strchr(buf, ' ');
+	if (owner && strncmp(owner + 1, id, strlen(id)) == 0 &&
+	    unlink(path) < 0)
+		log_errno("warning: could not release IP lease %s", path);
+}

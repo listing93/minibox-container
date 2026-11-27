@@ -33,6 +33,9 @@ int cgroup_prepare(const struct cgroup_limits *limits, bool rootless,
 int cgroup_attach(const char *parent, pid_t pid,
 		  const struct cgroup_limits *limits, char *path);
 
+/* exec 呼叫：把自己移進容器的 cgroup，之後 fork 的行程都受同樣的限制。 */
+int cgroup_join(const char *path, bool rootless);
+
 /* 容器結束後呼叫：容器裡是否有行程被 OOM killer 殺掉。 */
 bool cgroup_oom_killed(const char *path);
 

@@ -10,6 +10,7 @@
 #include <sys/random.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 __attribute__((format(printf, 1, 0)))
@@ -220,4 +221,42 @@ int run_command(const char *const argv[], bool quiet)
 			return -1;
 	}
 	return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+int proc_stat(pid_t pid, char *state, unsigned long long *starttime)
+{
+	char path[64], buf[1024], *p;
+	unsigned long long start;
+	char s;
+
+	snprintf(path, sizeof(path), "/proc/%d/stat", (int)pid);
+	if (read_file(path, buf, sizeof(buf)) < 0)
+		return -1;
+
+	/*
+	 * 格式是 "pid (指令名稱) 狀態 ppid ..."，啟動時間是第 22 個欄位。
+	 * 指令名稱裡可能有空白或括號，所以從最後一個 ')' 之後開始解析。
+	 */
+	p = strrchr(buf, ')');
+	if (!p || sscanf(p + 1,
+			 " %c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u %*u %*u"
+			 " %*d %*d %*d %*d %*d %*d %llu",
+			 &s, &start) != 2) {
+		errno = EINVAL;
+		return -1;
+	}
+	if (state)
+		*state = s;
+	if (starttime)
+		*starttime = start;
+	return 0;
+}
+
+void sleep_ms(long ms)
+{
+	struct timespec ts = { .tv_sec = ms / 1000,
+			       .tv_nsec = (ms % 1000) * 1000000L };
+
+	while (nanosleep(&ts, &ts) < 0 && errno == EINTR)
+		;
 }
