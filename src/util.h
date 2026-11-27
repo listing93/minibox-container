@@ -47,4 +47,14 @@ int remove_tree(const char *path);
  */
 int run_command(const char *const argv[], bool quiet);
 
+/*
+ * 讀取 /proc/<pid>/stat 裡行程的狀態（'R'、'S'、'Z' ...）和啟動時間
+ * （開機後經過的 clock tick 數）。不需要的欄位可以傳 NULL。
+ * 成功回傳 0；行程不存在時回傳 -1 並設定 errno。
+ */
+int proc_stat(pid_t pid, char *state, unsigned long long *starttime);
+
+/* 睡 ms 毫秒。 */
+void sleep_ms(long ms);
+
 #endif /* MINIBOX_UTIL_H */

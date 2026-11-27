@@ -33,6 +33,7 @@ test: $(BIN)
 	bash tests/test_m3.sh $(BIN) $(ROOTFS)
 	bash tests/test_m4.sh $(BIN) $(ROOTFS)
 	bash tests/test_m5.sh $(BIN) $(ROOTFS)
+	bash tests/test_m6.sh $(BIN) $(ROOTFS)
 
 # 下載 Alpine minirootfs 給 --rootfs 使用（已存在就略過）
 rootfs:

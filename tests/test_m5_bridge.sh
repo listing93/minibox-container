@@ -40,6 +40,16 @@ run_in() { "$BIN" run --rootfs "$ROOTFS" --net bridge "$@"; }
 # 容器內：印出 eth0 的 IP
 SHOW_IP='ip -4 -o addr show eth0 | awk "{print \$4}" | cut -d/ -f1'
 
+# host 上接在 minibox0 的 veth 數量。容器結束後 kernel 是在背景（workqueue）
+# 回收它的 network namespace，veth 會晚一點才消失，所以要數之前先等一下。
+veth_count() { ip -o link show master minibox0 | wc -l; }
+wait_no_veth() {
+	for _ in $(seq 50); do
+		[ "$(veth_count)" -eq 0 ] && return 0
+		sleep 0.1
+	done
+}
+
 # 在背景啟動一個容器，印出 IP 後再活 $2 秒。IP 寫到檔案 $1。
 start_container() {
 	run_in sh -c "$SHOW_IP; sleep $2" > "$1" &
@@ -63,6 +73,7 @@ check "/etc/hosts 把 hostname 對應到容器的 IP" "1" \
 	"$(run_in --hostname web sh -c 'ip=$('"$SHOW_IP"'); awk -v ip="$ip" "\$1 == ip && \$2 == \"web\"" /etc/hosts' | wc -l)"
 
 echo "容器之間與 host"
+wait_no_veth # 先等前面結束的容器的 veth 消失，下面才數得準
 start_container "$tmp/a" 3
 start_container "$tmp/b" 3
 ip_a=$(cat "$tmp/a")
@@ -74,12 +85,12 @@ check "容器之間可以互相 ping" "ok" \
 check "host 可以 ping 到容器" "ok" \
 	"$(ping -c1 -W2 "$ip_b" >/dev/null 2>&1 && echo ok)"
 check "執行中的容器在 host 上各有一個 veth 接在 minibox0" "2" \
-	"$(ip -o link show master minibox0 | wc -l)"
+	"$(veth_count)"
 wait
 
 echo "清理"
-check "容器結束後 host 端的 veth 會消失" "0" \
-	"$(ip -o link show master minibox0 | wc -l)"
+wait_no_veth
+check "容器結束後 host 端的 veth 會消失" "0" "$(veth_count)"
 check "容器結束後 IP 會被釋放" "0" "$(ls -A "$leases" | wc -l)"
 
 # 模擬 minibox 被 kill -9、來不及釋放 IP：持有者的 PID 已經不存在

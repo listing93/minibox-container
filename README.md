@@ -16,6 +16,29 @@ PID   USER     TIME  COMMAND
     4 root      0:00 ps
 ```
 
+像 Docker 一樣在背景執行、查看、進入和停止容器：
+
+```console
+$ ./build/minibox run -d --name web --rootfs rootfs/alpine sh -c 'echo web started; exec sleep 1000'
+f9a227971187
+$ ./build/minibox ps
+CONTAINER ID  NAME              STATUS        PID      IP            CREATED           COMMAND
+f9a227971187  web               running       620678   -             1 second ago      sh -c echo web started; exec sleep 1000
+$ ./build/minibox exec web ps
+PID   USER     TIME  COMMAND
+    1 root      0:00 sleep 1000
+    2 root      0:00 ps
+$ ./build/minibox logs web
+web started
+$ ./build/minibox stop web       # sleep 不處理 SIGTERM，10 秒後改送 SIGKILL
+web
+$ ./build/minibox ps -a
+CONTAINER ID  NAME              STATUS        PID      IP            CREATED           COMMAND
+f9a227971187  web               exited (137)  -        -             11 seconds ago    sh -c echo web started; exec sleep 1000
+$ ./build/minibox rm web
+web
+```
+
 ## 進度
 
 | 里程碑 | 功能 | 狀態 |
@@ -25,8 +48,8 @@ PID   USER     TIME  COMMAND
 | **M3** | 用 cgroups v2 限制資源（記憶體、CPU、行程數），支援 rootless | ✅ 完成 |
 | **M4** | 用 overlayfs 做 copy-on-write 根目錄與分層（`--layer`） | ✅ 完成 |
 | **M5** | 網路：network namespace、veth pair、bridge、NAT（自己實作 rtnetlink） | ✅ 完成 |
-| M6 | `run` / `ps` / `exec` / `stop` 子指令與容器狀態管理 | ⏳ 下一步 |
-| 加分 | seccomp、capabilities、從 registry 拉 OCI 映像檔 | |
+| **M6** | 背景執行與 `ps` / `exec` / `logs` / `stop` / `rm` 子指令、容器狀態管理 | ✅ 完成 |
+| 加分 | seccomp、capabilities、從 registry 拉 OCI 映像檔 | ⏳ 下一步 |
 
 ## 編譯與執行
 
@@ -42,13 +65,31 @@ make rootfs                                       # 下載 Alpine 到 rootfs/alp
 sudo ./build/minibox run ...                      # root 模式；不加 sudo 就是 rootless 模式
 sudo ./build/minibox run -m 64m -c 0.5 -p 50 ...  # 限制記憶體、CPU、行程數
 sudo ./build/minibox run -r rootfs/alpine --net bridge /bin/sh  # 有自己 IP、可以連外
+./build/minibox run -d --name web -r rootfs/alpine sleep 1000  # 在背景執行
+./build/minibox exec web /bin/sh                  # 進入執行中的容器
 make test                                         # 執行整合測試
 ```
+
+子指令：
+
+| 子指令 | 說明 |
+|---|---|
+| `run [選項] <指令>` | 在新的容器裡執行指令（選項見下表） |
+| `ps [-a] [-q]` | 列出執行中的容器；`-a` 包含已經結束的，`-q` 只印 ID |
+| `exec <容器> <指令>` | 在執行中的容器裡執行指令（同樣的 namespace、根目錄、cgroup） |
+| `logs [-f] <容器>` | 印出背景容器的輸出；`-f` 持續輸出直到容器結束 |
+| `stop [-t 秒數] <容器>...` | 先送 SIGTERM，逾時（預設 10 秒）再送 SIGKILL |
+| `rm [-f] <容器>...` | 刪除已經結束的容器；`-f` 先停掉執行中的容器 |
+
+`<容器>` 可以是名稱、完整 ID，或是 ID 開頭不重複的幾碼。
 
 `run` 的選項：
 
 | 選項 | 說明 |
 |---|---|
+| `-d`, `--detach` | 在背景執行，印出容器 ID；輸出寫進 log，用 `logs` 查看 |
+| `--name NAME` | 幫容器取名字，之後可以用名字指定它 |
+| `--rm` | 背景容器結束後自動刪除（前景容器結束後一律自動刪除） |
 | `-n`, `--hostname NAME` | 容器內的 hostname（預設 `minibox`） |
 | `-r`, `--rootfs DIR` | 用 `DIR` 當容器的根檔案系統（唯讀，容器的寫入另外存放） |
 | `-l`, `--layer DIR` | 在 rootfs 上面再疊一層唯讀的 `DIR`，可以重複指定，越後面越上層 |
@@ -66,6 +107,10 @@ make test                                         # 執行整合測試
 systemd-run --user --scope -p Delegate=yes ./build/minibox run -m 64m -p 50 /bin/sh
 ```
 
+`exec` 進入有資源限制的容器時也一樣：要把行程移進容器的 cgroup，必須
+從委派的 cgroup 出發（`systemd-run --user --scope -p Delegate=yes
+./build/minibox exec ...`），否則 minibox 會回報錯誤並提示這個指令。
+
 Ubuntu 22.04 的 systemd 預設只委派 `memory` 和 `pids` 給一般使用者，所以
 rootless 模式下 `--cpus` 會回報錯誤。想要 rootless 也能限制 CPU，可以
 （用 sudo）加上這個設定，然後登出再登入：
@@ -81,10 +126,12 @@ sudo systemctl daemon-reload
 終止時回傳 `128 + N`；指令無法執行時回傳 `126` / `127`；minibox
 本身失敗時回傳 `125`。
 
-使用 `--rootfs` 時，每個容器的寫入會暫存在
-`~/.local/share/minibox/containers/<容器 ID>/`（root 模式是
-`/var/lib/minibox/containers/<容器 ID>/`），容器結束就刪除。可以用環境變數
-`MINIBOX_STATE_DIR` 換到別的位置。
+每個容器在 `~/.local/share/minibox/containers/<容器 ID>/`（root 模式是
+`/var/lib/minibox/containers/<容器 ID>/`）有一個目錄，放狀態紀錄、背景
+容器的 log，以及 `--rootfs` 時容器寫入的內容。前景容器結束就刪除；背景
+容器結束後保留紀錄和 log，直到執行 `rm`。可以用環境變數
+`MINIBOX_STATE_DIR` 換到別的位置。root 和一般使用者的容器分開管理，
+`sudo minibox ps` 只看得到 root 的容器。
 
 ## 運作原理
 
@@ -168,7 +215,8 @@ root 模式                               rootless 模式（systemd 委派的 sc
   移進 cgroup，所以容器從第一個指令開始就受到限制。
 - **「內部行程限制」。** cgroup 一旦把 controller 開放給子 cgroup，自己就
   不能再有行程。rootless 模式下 minibox 本來就待在 scope 裡，所以要先把
-  自己移到 `supervisor` 這個葉節點，scope 才能開啟 controller。
+  scope 裡的行程（minibox 自己；`run -d` 時還有等著印出 ID 的前景
+  minibox）移到 `supervisor` 這個葉節點，scope 才能開啟 controller。
 - **controller 要一層一層開。** 子 cgroup 要用 `memory`，路徑上每一層的
   `cgroup.subtree_control` 都要先開啟 `+memory`。
 - **記憶體上限禁用 swap。** 同時把 `memory.swap.max` 設成 0，超過上限就
@@ -240,22 +288,71 @@ upper/     可寫入層：每個容器一份，容器結束就刪除
   有自己網路的沙盒，裡面的使用者可以建立 bridge 和 NAT 規則，但不會動到
   真正的 host。rootless 模式下 `make test` 會自動在沙盒裡測 bridge 模式。
 
+### M6：容器的生命週期
+
+```
+<state>/containers/<id>/
+├── state      狀態紀錄（id、名稱、狀態、PID、IP、cgroup、指令 ...）
+├── log        背景容器的輸出
+└── upper/ work/ merged/   overlayfs（見 M4）
+
+minibox run -d                          監控行程（背景）
+--------------                          ----------------
+socketpair()
+fork() ───────────────────────────────► setsid()，stdin 換成 /dev/null
+read() 等待 ...                          建立紀錄、clone() 容器（見 M1）
+     ◄──────────── 容器 ID ───────────── 確認指令開始執行
+印出 ID，結束                              輸出改寫到 log，等容器結束
+                                         清理，紀錄改成 exited
+```
+
+- **狀態紀錄是純文字檔，寫入是原子的。** 先寫到 `state.tmp` 再
+  `rename()`，讀的一方只會看到完整的舊版或新版，所以 `ps` 讀取不需要
+  上鎖。只有「檢查名稱沒有重複 + 建立紀錄」這一步用 `flock()` 保護，
+  兩個 minibox 同時搶同一個名稱也只有一個會成功。
+- **怎麼知道指令真的開始執行了？** 監控行程多開一條 `O_CLOEXEC` 的 pipe
+  給容器：`exec` 成功時 kernel 自動關閉它，監控行程讀到 EOF；失敗時容器
+  先寫入 1 個 byte。所以 `run -d /no/such/command` 會像前景執行一樣回傳
+  127，而不是印出一個馬上就死掉的容器 ID。
+- **`exec` 用 `setns()` 加入容器。** 從紀錄裡的 PID 找到
+  `/proc/<pid>/ns/` 底下的 namespace，依序加入。user namespace 一定要
+  第一個：rootless 時其他 namespace 都屬於它，先加入才有權限；mount
+  namespace 放最後，因為加入後根目錄和 `/proc` 都換成容器的。加入
+  PID namespace 只影響之後 fork 的子行程，所以最後還要再 fork 一次。
+  開始之前也會先加入容器的 cgroup，`exec` 的指令受同樣的資源限制。
+- **PID 會被重複使用。** 容器結束後，同一個 PID 可能已經是別的行程。紀錄
+  裡每個 PID 都搭配它的啟動時間（`/proc/<pid>/stat` 第 22 個欄位）；
+  `stop` 送訊號前先用 `pidfd_open()` 鎖定行程再確認啟動時間，就算行程
+  剛好結束、PID 被別人拿走，訊號也不會送錯人。
+- **`stop` 和 PID 1。** 先送 SIGTERM，逾時再送 SIGKILL，然後等監控行程
+  清理完才返回。kernel 不會把「預設動作」的訊號送給 namespace 的 PID 1，
+  所以沒有處理 SIGTERM 的 PID 1（例如 `sleep`）會等到逾時，這和
+  `docker stop` 的行為一樣。
+- **`kill <minibox 的 PID>` 也能正常收尾。** 監控行程收到 SIGTERM、SIGHUP
+  等訊號時會轉送給容器，等容器結束後照常清理，而不是自己先死掉、留下
+  殘骸。
+- **minibox 被 `kill -9` 時。** 容器會被 `PR_SET_PDEATHSIG` 帶走，但沒有人
+  更新紀錄。`ps` 發現監控行程已經不在，就顯示 `dead`；`rm` 會收拾剩下的
+  cgroup 目錄和 IP 分配紀錄。
+
 ## 專案結構
 
 ```
-src/main.c              命令列解析與子指令
-src/container.c         namespace、clone()、父子行程同步
+src/main.c              命令列解析、run 與背景執行（run -d）
+src/commands.c          ps、exec、logs、stop、rm 子指令（M6）
+src/container.c         namespace、clone()、父子行程同步、exec（setns）
+src/state.c             容器的狀態紀錄、名稱與 ID 查詢（M6）
 src/rootfs.c            pivot_root、/proc、/dev（M2）
 src/cgroup.c            cgroups v2 資源限制（M3）
 src/overlay.c           overlayfs 與分層（M4）
 src/network.c           網路模式、IP 分配、NAT、DNS（M5）
 src/netlink.c           rtnetlink：bridge、veth、IP、路由（M5）
-src/state.c             狀態目錄的位置
-src/util.c              錯誤訊息、檔案與目錄的小工具函式
+src/util.c              錯誤訊息、檔案、目錄與行程的小工具函式
 scripts/get-rootfs.sh   下載並驗證 Alpine minirootfs
 tests/test_m1.sh        M1 整合測試
 tests/test_m2.sh        M2 整合測試（需要先 make rootfs）
 tests/test_m3.sh        M3 整合測試（rootless 模式會用 systemd-run）
 tests/test_m4.sh        M4 整合測試（需要先 make rootfs）
 tests/test_m5.sh        M5 整合測試（bridge 部分在 test_m5_bridge.sh）
+tests/test_m6.sh        M6 整合測試（需要先 make rootfs）
 ```

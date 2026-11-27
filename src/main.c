@@ -2,25 +2,60 @@
  * minibox - 用 C 寫的迷你 container runtime。
  *
  * 用法：
- *   minibox run [--hostname NAME] [--rootfs DIR [--layer DIR]...]
+ *   minibox run [-d] [--name NAME] [--rm] [--hostname NAME]
+ *               [--rootfs DIR [--layer DIR]...]
  *               [--memory SIZE] [--cpus N] [--pids N]
  *               [--net none|host|bridge] <command> [args...]
+ *   minibox ps | exec | logs | stop | rm ...（見 commands.c）
  */
+#include "commands.h"
 #include "container.h"
 #include "util.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <getopt.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #define DEFAULT_HOSTNAME "minibox"
 
+/* 只有長選項、沒有單一字母的選項 */
+enum {
+	OPT_NAME = 256,
+	OPT_RM,
+};
+
 static void usage(FILE *out)
+{
+	fprintf(out,
+		"Usage:\n"
+		"  minibox run [options] <command> [args...]\n"
+		"                     run a command in a new container\n"
+		"  minibox ps [-a] [-q]\n"
+		"                     list containers\n"
+		"  minibox exec <container> <command> [args...]\n"
+		"                     run a command in a running container\n"
+		"  minibox logs [-f] <container>\n"
+		"                     show the output of a detached container\n"
+		"  minibox stop [-t SECONDS] <container>...\n"
+		"                     stop running containers\n"
+		"  minibox rm [-f] <container>...\n"
+		"                     remove stopped containers\n"
+		"\n"
+		"<container> is a container name, ID, or a unique prefix of "
+		"an ID.\n"
+		"Run 'minibox <command> --help' for the options of a "
+		"command.\n");
+}
+
+static void run_usage(FILE *out)
 {
 	fprintf(out,
 		"Usage:\n"
@@ -29,6 +64,14 @@ static void usage(FILE *out)
 		"Run <command> in new UTS, PID and mount namespaces.\n"
 		"\n"
 		"Options:\n"
+		"  -d, --detach          run in the background and print the"
+		" container ID;\n"
+		"                        the output goes to 'minibox logs'\n"
+		"      --name NAME       give the container a name\n"
+		"      --rm              remove a detached container when it"
+		" exits\n"
+		"                        (containers in the foreground are"
+		" always removed)\n"
 		"  -n, --hostname NAME   hostname inside the container"
 		" (default: " DEFAULT_HOSTNAME ")\n"
 		"  -r, --rootfs DIR      use DIR as the container's root"
@@ -149,9 +192,99 @@ static int parse_positive(const char *s, long *out)
 	return 0;
 }
 
+/* 讀滿 len 個位元組，或讀到 EOF 為止。回傳讀到的位元組數。 */
+static size_t read_full(int fd, char *buf, size_t len)
+{
+	size_t got = 0;
+	ssize_t n;
+
+	while (got < len) {
+		n = read(fd, buf + got, len - got);
+		if (n < 0 && errno == EINTR)
+			continue;
+		if (n <= 0)
+			break;
+		got += (size_t)n;
+	}
+	return got;
+}
+
+/*
+ * run -d：fork 出一個「監控行程」在背景建立容器、等它結束並清理，
+ * 前景的 minibox 只等它回報容器 ID，印出來就結束。
+ *
+ *   前景 minibox                        監控行程
+ *   ------------                        --------
+ *   socketpair()
+ *   fork() ---------------------------> setsid()：脫離終端機
+ *   read() 等待 ...                      stdin 換成 /dev/null
+ *                                       container_run()：建立容器 ...
+ *        <----------- 容器 ID ---------- 指令開始執行
+ *   印出 ID，結束                         輸出改寫到 log 檔，等容器結束
+ *
+ * 如果監控行程在指令開始執行前就失敗，錯誤訊息它已經印到終端機了，
+ * 前景的 minibox 讀到 EOF，就回收它並傳回它的結束碼。
+ */
+static int run_detached(struct container_config *cfg)
+{
+	char id[CONTAINER_ID_LEN + 1];
+	int sv[2], status, null_fd;
+	pid_t pid;
+
+	if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) < 0) {
+		log_errno("socketpair");
+		return MINIBOX_EXIT_FAILURE;
+	}
+
+	fflush(NULL);
+	pid = fork();
+	if (pid < 0) {
+		log_errno("fork");
+		close(sv[0]);
+		close(sv[1]);
+		return MINIBOX_EXIT_FAILURE;
+	}
+
+	if (pid == 0) {
+		/* 監控行程：自己一個 session，關掉終端機也不會收到 SIGHUP */
+		close(sv[0]);
+		setsid();
+		null_fd = open("/dev/null", O_RDWR | O_CLOEXEC);
+		if (null_fd >= 0) {
+			dup2(null_fd, STDIN_FILENO);
+			close(null_fd);
+		}
+		if (chdir("/") < 0) {
+			/* 不影響執行，只是原本的目錄會一直被佔用 */
+		}
+		cfg->ready_fd = sv[1];
+		exit(container_run(cfg));
+	}
+
+	close(sv[1]);
+	if (read_full(sv[0], id, CONTAINER_ID_LEN) == CONTAINER_ID_LEN) {
+		close(sv[0]);
+		id[CONTAINER_ID_LEN] = '\0';
+		printf("%s\n", id);
+		return 0;
+	}
+	close(sv[0]);
+
+	while (waitpid(pid, &status, 0) < 0) {
+		if (errno != EINTR)
+			return MINIBOX_EXIT_FAILURE;
+	}
+	if (WIFEXITED(status) && WEXITSTATUS(status) != 0)
+		return WEXITSTATUS(status);
+	return MINIBOX_EXIT_FAILURE;
+}
+
 static int cmd_run(int argc, char **argv)
 {
 	static const struct option long_opts[] = {
+		{ "detach",   no_argument,       NULL, 'd' },
+		{ "name",     required_argument, NULL, OPT_NAME },
+		{ "rm",       no_argument,       NULL, OPT_RM },
 		{ "hostname", required_argument, NULL, 'n' },
 		{ "rootfs",   required_argument, NULL, 'r' },
 		{ "layer",    required_argument, NULL, 'l' },
@@ -165,6 +298,7 @@ static int cmd_run(int argc, char **argv)
 	struct container_config cfg = {
 		.hostname = DEFAULT_HOSTNAME,
 		.rootless = (geteuid() != 0),
+		.ready_fd = -1,
 	};
 	const char *rootfs_arg = NULL;
 	const char *layer_args[CONTAINER_MAX_LAYERS];
@@ -172,9 +306,25 @@ static int cmd_run(int argc, char **argv)
 
 	/* 開頭的 "+"：遇到第一個非選項參數就停止解析，
 	 * 所以 `minibox run ls -l` 裡的 "-l" 是給 ls 的，不是給 minibox。 */
-	while ((opt = getopt_long(argc, argv, "+n:r:l:m:c:p:N:h", long_opts,
+	while ((opt = getopt_long(argc, argv, "+dn:r:l:m:c:p:N:h", long_opts,
 				  NULL)) != -1) {
 		switch (opt) {
+		case 'd':
+			cfg.detach = true;
+			break;
+		case OPT_NAME:
+			if (!state_valid_name(optarg)) {
+				log_error("invalid --name \"%s\" (letters, digits"
+					  " and _.- only, starting with a letter"
+					  " or digit, at most %d characters)",
+					  optarg, STATE_NAME_MAX);
+				return 2;
+			}
+			cfg.name = optarg;
+			break;
+		case OPT_RM:
+			cfg.autoremove = true;
+			break;
 		case 'n':
 			cfg.hostname = optarg;
 			break;
@@ -218,17 +368,17 @@ static int cmd_run(int argc, char **argv)
 			}
 			break;
 		case 'h':
-			usage(stdout);
+			run_usage(stdout);
 			return 0;
 		default:
-			usage(stderr);
+			run_usage(stderr);
 			return 2;
 		}
 	}
 
 	if (optind >= argc) {
 		log_error("run: missing command");
-		usage(stderr);
+		run_usage(stderr);
 		return 2;
 	}
 	cfg.argv = &argv[optind];
@@ -249,18 +399,35 @@ static int cmd_run(int argc, char **argv)
 			return MINIBOX_EXIT_FAILURE;
 	}
 
+	if (cfg.detach)
+		return run_detached(&cfg);
 	return container_run(&cfg);
 }
 
 int main(int argc, char **argv)
 {
+	static const struct {
+		const char *name;
+		int (*fn)(int argc, char **argv);
+	} commands[] = {
+		{ "run", cmd_run },
+		{ "ps", cmd_ps },
+		{ "exec", cmd_exec },
+		{ "logs", cmd_logs },
+		{ "stop", cmd_stop },
+		{ "rm", cmd_rm },
+	};
+	size_t i;
+
 	if (argc < 2) {
 		usage(stderr);
 		return 2;
 	}
 
-	if (strcmp(argv[1], "run") == 0)
-		return cmd_run(argc - 1, argv + 1);
+	for (i = 0; i < sizeof(commands) / sizeof(commands[0]); i++) {
+		if (strcmp(argv[1], commands[i].name) == 0)
+			return commands[i].fn(argc - 1, argv + 1);
+	}
 
 	if (strcmp(argv[1], "-h") == 0 || strcmp(argv[1], "--help") == 0) {
 		usage(stdout);

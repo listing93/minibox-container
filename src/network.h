@@ -50,4 +50,10 @@ int network_write_etc(const struct network *net, const char *hostname);
 /* 容器結束後父行程呼叫：釋放 IP。veth 會隨著容器的 netns 一起消失。 */
 void network_release(const struct network *net);
 
+/*
+ * rm 清理 dead 的容器時呼叫（minibox 被 kill -9，沒機會呼叫 network_release）：
+ * 如果 ip 的分配紀錄還屬於容器 id，就刪除它。
+ */
+void network_release_stale(bool rootless, const char *ip, const char *id);
+
 #endif /* MINIBOX_NETWORK_H */

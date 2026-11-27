@@ -42,6 +42,12 @@ is_alive() {
 	[ -n "$state" ] && [ "${state#Z}" = "$state" ]
 }
 
+# 用獨立的暫存目錄放容器的狀態紀錄：最後一個測試會故意 kill -9 minibox，
+# 留下 dead 的紀錄，不要弄髒真正的狀態目錄
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+export MINIBOX_STATE_DIR="$tmp/state"
+
 host_hostname=$(hostname)
 host_init=$(cat /proc/1/comm)
 marker="minibox-test-$$"
