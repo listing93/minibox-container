@@ -20,49 +20,14 @@
  * work/ 是 overlayfs 自己用的暫存區，必須和 upper 在同一個檔案系統上。
  */
 #include "overlay.h"
+#include "state.h"
 #include "util.h"
 
 #include <errno.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
-
-/*
- * 容器暫存目錄的位置：
- *   環境變數 MINIBOX_STATE_DIR（有設定的話）
- *   root 模式：     /var/lib/minibox
- *   rootless 模式： $XDG_DATA_HOME/minibox 或 ~/.local/share/minibox
- */
-static int state_dir(bool rootless, char *out)
-{
-	const char *env = getenv("MINIBOX_STATE_DIR");
-	int n;
-
-	if (env && *env)
-		n = snprintf(out, PATH_MAX, "%s", env);
-	else if (!rootless)
-		n = snprintf(out, PATH_MAX, "/var/lib/minibox");
-	else if ((env = getenv("XDG_DATA_HOME")) && *env)
-		n = snprintf(out, PATH_MAX, "%s/minibox", env);
-	else if ((env = getenv("HOME")) && *env)
-		n = snprintf(out, PATH_MAX, "%s/.local/share/minibox", env);
-	else {
-		log_error("cannot find a state directory; set MINIBOX_STATE_DIR");
-		return -1;
-	}
-
-	if (n < 0 || n >= PATH_MAX) {
-		log_error("state directory path too long");
-		return -1;
-	}
-	if (out[0] != '/') {
-		log_error("state directory must be an absolute path: %s", out);
-		return -1;
-	}
-	return 0;
-}
 
 /* overlay 的選項用 ',' 分隔、lowerdir 用 ':' 分隔，路徑裡不能有這兩個字元。 */
 static int check_layer_path(const char *path)

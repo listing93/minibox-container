@@ -9,6 +9,7 @@
 #include <string.h>
 #include <sys/random.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 __attribute__((format(printf, 1, 0)))
@@ -190,4 +191,33 @@ static int remove_tree_at(int parent_fd, const char *name)
 int remove_tree(const char *path)
 {
 	return remove_tree_at(AT_FDCWD, path);
+}
+
+int run_command(const char *const argv[], bool quiet)
+{
+	pid_t pid;
+	int status, null_fd;
+
+	pid = fork();
+	if (pid < 0)
+		return -1;
+
+	if (pid == 0) {
+		if (quiet) {
+			null_fd = open("/dev/null", O_WRONLY | O_CLOEXEC);
+			if (null_fd >= 0) {
+				dup2(null_fd, STDOUT_FILENO);
+				dup2(null_fd, STDERR_FILENO);
+			}
+		}
+		/* execvp 的參數型別是 char *const[]，內容不會被修改，可以安全轉型 */
+		execvp(argv[0], (char *const *)argv);
+		_exit(127);
+	}
+
+	while (waitpid(pid, &status, 0) < 0) {
+		if (errno != EINTR)
+			return -1;
+	}
+	return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 }

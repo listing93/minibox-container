@@ -4,6 +4,7 @@
 #include <stdbool.h>
 
 #include "cgroup.h"
+#include "network.h"
 
 /* minibox 本身失敗時使用的結束碼（和 docker 的慣例相同）。 */
 #define MINIBOX_EXIT_FAILURE 125
@@ -22,6 +23,7 @@ struct container_config {
 	char **argv;          /* 要執行的指令，以 NULL 結尾 */
 	bool rootless;        /* 是否額外建立 user namespace（非 root 模式） */
 	struct cgroup_limits limits; /* 資源限制；全部為 0 時不建立 cgroup */
+	enum net_mode net_mode;      /* 網路模式（--net），預設 NET_NONE */
 };
 
 /*
