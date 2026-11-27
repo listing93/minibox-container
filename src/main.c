@@ -5,11 +5,14 @@
  *   minibox run [-d] [--name NAME] [--rm] [--hostname NAME]
  *               [--rootfs DIR [--layer DIR]...]
  *               [--memory SIZE] [--cpus N] [--pids N]
- *               [--net none|host|bridge] <command> [args...]
+ *               [--net none|host|bridge] [--cap-add CAP] [--cap-drop CAP]
+ *               [--security-opt OPT] <command> [args...]
  *   minibox ps | exec | logs | stop | rm ...（見 commands.c）
  */
+#include "caps.h"
 #include "commands.h"
 #include "container.h"
+#include "security.h"
 #include "util.h"
 
 #include <errno.h>
@@ -30,6 +33,9 @@
 enum {
 	OPT_NAME = 256,
 	OPT_RM,
+	OPT_CAP_ADD,
+	OPT_CAP_DROP,
+	OPT_SECURITY_OPT,
 };
 
 static void usage(FILE *out)
@@ -87,11 +93,29 @@ static void run_usage(FILE *out)
 		"                        host (share the host network) or\n"
 		"                        bridge (own IP on " NET_BRIDGE_NAME
 		" with NAT, root only)\n"
+		"      --cap-add CAP     keep a capability that is dropped by"
+		" default,\n"
+		"                        e.g. NET_ADMIN or SYS_TIME; ALL for"
+		" all of them\n"
+		"      --cap-drop CAP    drop a capability; ALL to drop every"
+		" one\n"
+		"                        (both repeatable or comma-separated)\n"
+		"      --security-opt OPT\n"
+		"                        seccomp=unconfined: no seccomp filter\n"
+		"                        no-new-privileges: setuid programs do"
+		" not gain\n"
+		"                        privileges\n"
 		"  -h, --help            show this help\n"
 		"\n"
 		"With --rootfs, the container writes to a temporary overlayfs\n"
 		"layer that is deleted when it exits; the rootfs and layers are\n"
 		"never modified.\n"
+		"\n"
+		"Root in the container keeps only the 14 capabilities that"
+		" docker keeps,\n"
+		"and a seccomp filter blocks dangerous system calls such as"
+		" unshare,\n"
+		"mount, keyctl and kexec_load.\n"
 		"\n"
 		"When not started as root, minibox also creates a user namespace\n"
 		"and maps your user to root inside the container (rootless mode).\n"
@@ -292,6 +316,9 @@ static int cmd_run(int argc, char **argv)
 		{ "cpus",     required_argument, NULL, 'c' },
 		{ "pids",     required_argument, NULL, 'p' },
 		{ "net",      required_argument, NULL, 'N' },
+		{ "cap-add",  required_argument, NULL, OPT_CAP_ADD },
+		{ "cap-drop", required_argument, NULL, OPT_CAP_DROP },
+		{ "security-opt", required_argument, NULL, OPT_SECURITY_OPT },
 		{ "help",     no_argument,       NULL, 'h' },
 		{ NULL, 0, NULL, 0 },
 	};
@@ -302,7 +329,10 @@ static int cmd_run(int argc, char **argv)
 	};
 	const char *rootfs_arg = NULL;
 	const char *layer_args[CONTAINER_MAX_LAYERS];
+	uint64_t cap_add = 0, cap_drop = 0;
 	int opt, i;
+
+	security_defaults(&cfg.security);
 
 	/* 開頭的 "+"：遇到第一個非選項參數就停止解析，
 	 * 所以 `minibox run ls -l` 裡的 "-l" 是給 ls 的，不是給 minibox。 */
@@ -367,6 +397,18 @@ static int cmd_run(int argc, char **argv)
 				return 2;
 			}
 			break;
+		case OPT_CAP_ADD:
+			if (caps_parse(optarg, &cap_add) < 0)
+				return 2;
+			break;
+		case OPT_CAP_DROP:
+			if (caps_parse(optarg, &cap_drop) < 0)
+				return 2;
+			break;
+		case OPT_SECURITY_OPT:
+			if (security_parse_opt(optarg, &cfg.security) < 0)
+				return 2;
+			break;
 		case 'h':
 			run_usage(stdout);
 			return 0;
@@ -382,6 +424,7 @@ static int cmd_run(int argc, char **argv)
 		return 2;
 	}
 	cfg.argv = &argv[optind];
+	cfg.security.caps = caps_resolve(cap_add, cap_drop);
 
 	if (cfg.nlayers > 0 && !rootfs_arg) {
 		log_error("run: --layer requires --rootfs");

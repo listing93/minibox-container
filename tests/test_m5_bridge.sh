@@ -78,14 +78,15 @@ start_container "$tmp/a" 3
 start_container "$tmp/b" 3
 ip_a=$(cat "$tmp/a")
 ip_b=$(cat "$tmp/b")
+# 要在下面再啟動第三個容器之前數：它結束後 veth 也會晚一點才消失
+check "執行中的容器在 host 上各有一個 veth 接在 minibox0" "2" \
+	"$(veth_count)"
 check "同時執行的兩個容器拿到不同的 IP" "yes" \
 	"$([ -n "$ip_a" ] && [ -n "$ip_b" ] && [ "$ip_a" != "$ip_b" ] && echo yes || echo no)"
 check "容器之間可以互相 ping" "ok" \
 	"$(run_in sh -c "ping -c1 -W2 $ip_a >/dev/null && echo ok")"
 check "host 可以 ping 到容器" "ok" \
 	"$(ping -c1 -W2 "$ip_b" >/dev/null 2>&1 && echo ok)"
-check "執行中的容器在 host 上各有一個 veth 接在 minibox0" "2" \
-	"$(veth_count)"
 wait
 
 echo "清理"

@@ -23,7 +23,8 @@ struct container_config {
 	bool rootless;        /* 是否額外建立 user namespace（非 root 模式） */
 	struct cgroup_limits limits; /* 資源限制；全部為 0 時不建立 cgroup */
 	enum net_mode net_mode;      /* 網路模式（--net），預設 NET_NONE */
-	bool detach;          /* run -d：在背景執行，輸出寫到 log 檔 */
+	struct security_opts security; /* capability、seccomp（security.h） */
+	bool detach;         /* run -d：在背景執行，輸出寫到 log 檔 */
 	bool autoremove;      /* run -d --rm：結束後自動刪除紀錄 */
 	int ready_fd;         /* run -d：指令開始執行後，把容器 ID 寫到這裡
 			       * 通知前景的 minibox；不是 -d 時為 -1 */
