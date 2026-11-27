@@ -1,7 +1,37 @@
 # minibox
 
 用 C 從零打造的迷你 container runtime。只用 Linux 系統呼叫和 libc，
-不依賴 Docker、runc 或任何第三方函式庫。
+不依賴 Docker、runc 或任何第三方函式庫。可以直接執行 Docker Hub 上的映像檔：
+
+```console
+$ ./build/minibox pull python:3.12-alpine
+Pulling docker.io/library/python:3.12-alpine (linux/amd64)
+  881fc932939e: downloading 3.7 MB
+  881fc932939e: done
+  aa121b1b1cdb: downloading 402.3 kB
+  aa121b1b1cdb: done
+  113b91713f05: downloading 13.1 MB
+  113b91713f05: done
+  cc36311dc778: downloading 0.2 kB
+  cc36311dc778: done
+Digest: sha256:a61cbd76a882645de7f91423329fe43a67eed60d7da24f9e5331414bb3618b20
+Pulled docker.io/library/python:3.12-alpine (image ID 4076016aea54)
+$ ./build/minibox run --image python:3.12-alpine python3 -c "import platform; print(platform.python_version())"
+3.12.16
+$ ./build/minibox run --image alpine cat /etc/alpine-release   # 本機沒有就自動下載
+Unable to find image 'alpine' locally
+Pulling docker.io/library/alpine:latest (linux/amd64)
+  881fc932939e: already exists                                  # 和 python 共用最底層
+Digest: sha256:0f49f331d9212aff11b932863be4eb01cdf962969aa86dab7d1ee21ac6f5f52b
+Pulled docker.io/library/alpine:latest (image ID 3ea06e4cb95e)
+3.24.4
+$ ./build/minibox images
+REPOSITORY                            TAG               IMAGE ID      CREATED           SIZE
+python                                3.12-alpine       4076016aea54  21 days ago       17.2 MB
+alpine                                latest            3ea06e4cb95e  21 days ago       3.7 MB
+```
+
+也可以直接用一個目錄當根檔案系統：
 
 ```console
 $ make rootfs                 # 下載 Alpine minirootfs
@@ -62,15 +92,18 @@ Capability bounding set: net_bind_service
 | **M5** | 網路：network namespace、veth pair、bridge、NAT（自己實作 rtnetlink） | ✅ 完成 |
 | **M6** | 背景執行與 `ps` / `exec` / `logs` / `stop` / `rm` 子指令、容器狀態管理 | ✅ 完成 |
 | 加分 | capabilities、seccomp、`/proc` 與裝置檔的保護 | ✅ 完成 |
-| 加分 | 從 registry 拉 OCI 映像檔 | ⏳ 下一步 |
+| 加分 | 從 registry 下載 OCI 映像檔（`pull` / `images` / `rmi`、`run --image`） | ✅ 完成 |
 
 ## 編譯與執行
 
-需求：Linux（已在 Ubuntu 22.04、kernel 6.8 上測試）、`gcc`、`make`，
-下載 rootfs 需要 `curl` 或 `wget`。
+需求：Linux（已在 Ubuntu 22.04、kernel 6.8 上測試）、`gcc`、`make`。
+下載映像檔需要 `curl`（HTTPS）和 `gzip`；`make rootfs` 需要 `curl` 或
+`wget`。測試另外用到 `python3`。
 
 ```sh
 make                                              # 編譯出 build/minibox
+./build/minibox run --image alpine /bin/sh        # 執行 Docker Hub 的映像檔
+./build/minibox run --image redis:7-alpine        # 執行映像檔的預設指令
 make rootfs                                       # 下載 Alpine 到 rootfs/alpine
 ./build/minibox run --rootfs rootfs/alpine /bin/sh   # 在 Alpine 裡開 shell
 ./build/minibox run -r rootfs/alpine -l myapp /bin/sh  # 再疊一層 myapp 目錄
@@ -94,6 +127,9 @@ make test                                         # 執行整合測試
 | `logs [-f] <容器>` | 印出背景容器的輸出；`-f` 持續輸出直到容器結束 |
 | `stop [-t 秒數] <容器>...` | 先送 SIGTERM，逾時（預設 10 秒）再送 SIGKILL |
 | `rm [-f] <容器>...` | 刪除已經結束的容器；`-f` 先停掉執行中的容器 |
+| `pull <映像檔>` | 從 registry 下載映像檔，例如 `alpine`、`python:3.12-alpine`、`quay.io/prometheus/busybox`、`alpine@sha256:...` |
+| `images [-q]` | 列出下載好的映像檔（SIZE 是下載的大小） |
+| `rmi <映像檔>...` | 刪除映像檔；沒有別的映像檔在用的 layer 一起刪掉 |
 
 `<容器>` 可以是名稱、完整 ID，或是 ID 開頭不重複的幾碼。
 
@@ -105,8 +141,10 @@ make test                                         # 執行整合測試
 | `--name NAME` | 幫容器取名字，之後可以用名字指定它 |
 | `--rm` | 背景容器結束後自動刪除（前景容器結束後一律自動刪除） |
 | `-n`, `--hostname NAME` | 容器內的 hostname（預設 `minibox`） |
+| `--image IMAGE` | 執行映像檔（本機沒有就先下載）；指令可以省略，給了參數就取代映像檔的 `CMD` |
+| `--entrypoint CMD` | 換掉映像檔的 `ENTRYPOINT`（`""` 代表不要） |
 | `-r`, `--rootfs DIR` | 用 `DIR` 當容器的根檔案系統（唯讀，容器的寫入另外存放） |
-| `-l`, `--layer DIR` | 在 rootfs 上面再疊一層唯讀的 `DIR`，可以重複指定，越後面越上層 |
+| `-l`, `--layer DIR` | 在 rootfs 或映像檔上面再疊一層唯讀的 `DIR`，可以重複指定，越後面越上層 |
 | `-m`, `--memory SIZE` | 記憶體上限，例如 `64m`、`1g`（同時禁用 swap） |
 | `-c`, `--cpus N` | CPU 上限，例如 `0.5` 代表半顆 CPU |
 | `-p`, `--pids N` | 容器內最多可以有幾個行程 |
@@ -146,9 +184,9 @@ sudo systemctl daemon-reload
 每個容器在 `~/.local/share/minibox/containers/<容器 ID>/`（root 模式是
 `/var/lib/minibox/containers/<容器 ID>/`）有一個目錄，放狀態紀錄、背景
 容器的 log，以及 `--rootfs` 時容器寫入的內容。前景容器結束就刪除；背景
-容器結束後保留紀錄和 log，直到執行 `rm`。可以用環境變數
-`MINIBOX_STATE_DIR` 換到別的位置。root 和一般使用者的容器分開管理，
-`sudo minibox ps` 只看得到 root 的容器。
+容器結束後保留紀錄和 log，直到執行 `rm`。下載的映像檔放在同一個位置的
+`images/` 底下。可以用環境變數 `MINIBOX_STATE_DIR` 換到別的位置。root 和
+一般使用者的容器、映像檔分開管理，`sudo minibox ps` 只看得到 root 的容器。
 
 ## 運作原理
 
@@ -408,14 +446,78 @@ capability，root 模式下就是 host 真正的 root。這一步把它的權限
   seccomp=unconfined` 時同樣的呼叫會成功（證明擋下它的是 seccomp）。
 - **還沒做的。** 過濾器是黑名單（45 條規則），Docker 是白名單（只放行三百多個），
   新 kernel 加了危險的系統呼叫要記得補；沒有 AppArmor / SELinux；不指定
-  `--rootfs` 時容器和 host 共用檔案系統，只適合示範 namespace。最安全的
-  用法是 rootless 模式：就算容器逃了出來，也只是一般使用者。
+  `--rootfs` 或 `--image` 時容器和 host 共用檔案系統，只適合示範 namespace。
+  最安全的用法是 rootless 模式：就算容器逃了出來，也只是一般使用者。
+
+### 加分：OCI 映像檔
+
+Docker Hub 上的映像檔是 OCI 格式：一堆用內容的 SHA-256 命名的檔案。
+`minibox pull python:3.12-alpine` 做的事：
+
+```
+GET /v2/library/python/manifests/3.12-alpine    → 401，WWW-Authenticate 說去哪裡拿 token
+GET https://auth.docker.io/token?scope=...       → 匿名的 token
+GET /v2/library/python/manifests/3.12-alpine    → index：每個平台一份 manifest
+        選出 linux/amd64
+GET /v2/library/python/manifests/sha256:...     → manifest：一個設定檔 + 4 個 layer
+GET /v2/library/python/blobs/sha256:...（設定檔） → CMD、ENV、WORKDIR，和每層的 diff_id
+GET /v2/library/python/blobs/sha256:...（layer）  → tar.gz，一邊解壓一邊解開、算 SHA-256
+```
+
+```
+<state>/images/
+├── repositories            名稱 → manifest 的 digest，例如 docker.io/library/python:3.12-alpine sha256:a61c...
+├── blobs/sha256/<hex>      manifest 和設定檔
+├── layers/<diff_id>/       解開的 layer，不同映像檔共用
+└── tmp/                    下載和解壓中的暫存檔
+```
+
+`run --image` 把映像檔的 layer 由下往上當成 overlayfs 的 lowerdir（見 M4），
+再套用設定檔裡的 `ENTRYPOINT`、`CMD`、`Env` 和 `WorkingDir`。
+
+- **內容定址，每一層都自己驗證。** manifest、設定檔和壓縮的 layer 下載後
+  都要算 SHA-256，和它的 digest 比對；layer 解壓後的串流也一邊解開一邊算，
+  和設定檔裡的 `diff_id` 比對。就算 registry 或中間的 CDN 被竄改，也不會
+  用到錯的內容。用 digest 指定（`alpine@sha256:...`）時，拿到的內容永遠一樣。
+- **layer 是不可信任的 tar。** 惡意的 layer 可能用 `../../etc/cron.d/x`、
+  或先放一個 `etc -> /etc` 的 symlink 再寫 `etc/x`，騙解壓程式寫到 layer
+  外面（真實的 CVE 很多）。所以不用系統的 `tar`，而是自己實作：從 layer 的
+  根目錄開始，用 `openat(O_NOFOLLOW | O_DIRECTORY)` 一層一層打開目錄，
+  最後只用「目錄 fd + 檔名」的 `*at()` 系統呼叫建立檔案。路徑上任何一層
+  是 symlink 就會失敗，不可能被帶到別的地方。測試裡用 Python 產生了好幾種
+  惡意的 tar 確認這一點。
+- **whiteout 轉成 overlayfs 的格式。** layer 裡 `.wh.<名稱>` 代表「刪掉下層的
+  這個檔案」，轉成 overlayfs 認得的 0/0 字元裝置（Linux 5.8 起一般使用者也能
+  建立）；`.wh..wh..opq` 代表「整個目錄換掉」，轉成目錄的 opaque xattr。
+  root 用 `trusted.*`、rootless 用 `user.*`，和 M4 掛載 overlay 時的
+  `userxattr` 選項一致。
+- **layer 共用。** layer 用解壓後的 digest 命名，`python:3.12-alpine` 是用
+  alpine 做的，所以之後再下載 `alpine` 時最底層顯示 `already exists`，
+  不用重新下載，磁碟上也只有一份。
+- **不會留下下載到一半的映像檔。** layer 先解到 `tmp/`，驗證通過才
+  `rename()` 進 `layers/`；manifest 和名稱最後才寫入。中途失敗或被中斷，
+  `images` 都不會看到壞掉的映像檔。
+- **token 不放在命令列。** HTTPS 交給 `curl` 指令，但 token 寫在權限 `0600`
+  的檔案裡，用 `curl -H @檔案` 傳過去。命令列會出現在 `/proc/<pid>/cmdline`，
+  同一台機器的其他使用者都看得到。轉址到 CDN 時，curl 也不會把 token 帶過去。
+- **`rmi` 是標記再清除（mark and sweep）。** 把所有名稱和容器（包括已經結束
+  的）用到的 manifest、設定檔和 layer 標成要保留，其他的刪掉。有容器在用的
+  映像檔不能刪，因為它的 layer 是容器的 lowerdir。`run` 從找到映像檔到寫好
+  容器紀錄之間拿著 `flock(LOCK_SH)`，`rmi` 要拿 `LOCK_EX`，所以不會在這
+  中間被刪掉。
+- **自己寫的部分。** JSON 解析器（`src/json.c`）、SHA-256（`src/sha256.c`）、
+  tar 解壓（`src/tar.c`）和 registry 協定都是自己寫的；只有 TLS 交給 `curl`、
+  gzip 解壓交給 `gzip` 指令（和 NAT 交給 `iptables` 一樣）。
+- **還沒做的。** 映像檔的 `USER` 不支援，一律以 root 執行（會印出警告）；
+  需要登入的私有映像檔；zstd 壓縮的 layer；rootless 模式下所有檔案的擁有者
+  都是容器裡的 root；layer 裡的 xattr（例如 file capability）和修改時間
+  不會保留。
 
 ## 專案結構
 
 ```
 src/main.c              命令列解析、run 與背景執行（run -d）
-src/commands.c          ps、exec、logs、stop、rm 子指令（M6）
+src/commands.c          ps、exec、logs、stop、rm（M6）與 pull、images、rmi 子指令
 src/container.c         namespace、clone()、父子行程同步、exec（setns）
 src/state.c             容器的狀態紀錄、名稱與 ID 查詢（M6）
 src/security.c          exec 之前收緊權限的順序（安全性）
@@ -426,6 +528,11 @@ src/cgroup.c            cgroups v2 資源限制（M3）
 src/overlay.c           overlayfs 與分層（M4）
 src/network.c           網路模式、IP 分配、NAT、DNS（M5）
 src/netlink.c           rtnetlink：bridge、veth、IP、路由（M5）
+src/image.c             本機的映像檔倉庫：pull、讀取、rmi 與垃圾回收（OCI）
+src/registry.c          registry 協定：映像檔名稱、token、manifest 與 blob（OCI）
+src/tar.c               安全的 tar 解壓與 whiteout 轉換（OCI）
+src/json.c              JSON 解析器（OCI）
+src/sha256.c            SHA-256（OCI）
 src/util.c              錯誤訊息、檔案、目錄與行程的小工具函式
 scripts/get-rootfs.sh   下載並驗證 Alpine minirootfs
 tests/test_m1.sh        M1 整合測試
@@ -436,4 +543,7 @@ tests/test_m5.sh        M5 整合測試（bridge 部分在 test_m5_bridge.sh）
 tests/test_m6.sh        M6 整合測試（需要先 make rootfs）
 tests/test_security.sh  capabilities、seccomp、/proc 保護的整合測試
 tests/secprobe.c        測試用：直接發出系統呼叫，檢查 seccomp 的規則
+tests/test_oci.sh       映像檔的整合測試（下載的部分需要網路）
+tests/imgprobe.c        測試用：不經過網路測試 tar、JSON、SHA-256
+tests/mktar.py          測試用：產生各種（包括惡意的）tar
 ```

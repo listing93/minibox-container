@@ -10,8 +10,8 @@
 /* minibox 本身失敗時使用的結束碼（和 docker 的慣例相同）。 */
 #define MINIBOX_EXIT_FAILURE 125
 
-/* --layer 最多可以疊幾層。 */
-#define CONTAINER_MAX_LAYERS 16
+/* 唯讀層最多幾層（映像檔的 layer 加上 --layer）。 */
+#define CONTAINER_MAX_LAYERS 128
 
 struct container_config {
 	const char *hostname; /* 新 UTS namespace 裡的 hostname */
@@ -28,6 +28,12 @@ struct container_config {
 	bool autoremove;      /* run -d --rm：結束後自動刪除紀錄 */
 	int ready_fd;         /* run -d：指令開始執行後，把容器 ID 寫到這裡
 			       * 通知前景的 minibox；不是 -d 時為 -1 */
+
+	/* --image 才有（否則是 NULL / -1），見 image.c */
+	char **env;           /* 映像檔的環境變數（"KEY=VALUE"，以 NULL 結尾） */
+	const char *workdir;  /* 映像檔的工作目錄 */
+	const char *image;    /* manifest 的 digest，存進狀態紀錄給 exec、rmi 用 */
+	int image_lock_fd;    /* 映像檔倉庫的 LOCK_SH，建好狀態紀錄就關掉 */
 };
 
 /*

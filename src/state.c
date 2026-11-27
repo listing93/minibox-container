@@ -151,14 +151,14 @@ int state_save(const struct container_state *st)
 		"id=%s\nname=%s\nstatus=%s\nexit_code=%d\ncreated=%lld\n"
 		"monitor=%d\nmonitor_start=%llu\npid=%d\npid_start=%llu\n"
 		"detached=%d\nautoremove=%d\nrootfs=%d\n"
-		"caps=%llx\nseccomp=%d\nno_new_privs=%d\n"
+		"caps=%llx\nseccomp=%d\nno_new_privs=%d\nimage=%s\n"
 		"ip=%s\ncgroup=%s\ncommand=%s\n",
 		st->id, st->name, status_names[st->status], st->exit_code,
 		st->created, (int)st->monitor, st->monitor_start,
 		(int)st->pid, st->pid_start, st->detached, st->autoremove,
 		st->rootfs, (unsigned long long)st->security.caps,
-		st->security.seccomp, st->security.no_new_privs, st->ip,
-		st->cgroup, st->command);
+		st->security.seccomp, st->security.no_new_privs, st->image,
+		st->ip, st->cgroup, st->command);
 
 	err = ferror(f);
 	if (fclose(f) != 0 || err) {
@@ -234,6 +234,8 @@ static int state_load(const char *dir, struct container_state *st)
 			st->security.seccomp = (value[0] == '1');
 		else if (strcmp(line, "no_new_privs") == 0)
 			st->security.no_new_privs = (value[0] == '1');
+		else if (strcmp(line, "image") == 0 && digest_valid(value))
+			copy_str(st->image, sizeof(st->image), value);
 		else if (strcmp(line, "ip") == 0)
 			copy_str(st->ip, sizeof(st->ip), value);
 		else if (strcmp(line, "cgroup") == 0)

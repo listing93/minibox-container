@@ -11,4 +11,9 @@ int cmd_logs(int argc, char **argv);
 int cmd_stop(int argc, char **argv);
 int cmd_rm(int argc, char **argv);
 
+/* 管理映像檔的子指令（加分項目，見 image.c）。 */
+int cmd_pull(int argc, char **argv);
+int cmd_images(int argc, char **argv);
+int cmd_rmi(int argc, char **argv);
+
 #endif /* MINIBOX_COMMANDS_H */
