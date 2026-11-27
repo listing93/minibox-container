@@ -14,7 +14,8 @@
  *   寫 1 個 byte 到 pipe ----------------->  ... read() 返回：開始！
  *   忽略 SIGINT / SIGQUIT                    sethostname()
  *   waitpid()                                把 "/" 設成 private
- *        |                                   [--rootfs] 切換根目錄（rootfs.c）
+ *        |                                   [--rootfs] 掛載 overlay（overlay.c）
+ *        |                                              切換根目錄（rootfs.c）
  *        |                                   [否則] 重新掛載 /proc
  *        ^                                   execvp(指令)
  *        +------------ 結束狀態 -------------+
@@ -23,6 +24,7 @@
  * （或掛掉），子行程的 read() 會讀到 EOF，子行程就直接結束，什麼都不執行。
  */
 #include "container.h"
+#include "overlay.h"
 #include "rootfs.h"
 #include "util.h"
 
@@ -49,6 +51,7 @@
 
 struct child_args {
 	const struct container_config *cfg;
+	const struct overlay *overlay; /* 有 --rootfs 時才有，否則是 NULL */
 	int sync_fd[2]; /* [0]：讀取端（子行程用），[1]：寫入端（父行程用） */
 };
 
@@ -71,7 +74,7 @@ static int wait_for_parent(int fd)
 	return (n == 1) ? 0 : -1;
 }
 
-static int setup_mounts(const struct container_config *cfg)
+static int setup_mounts(const struct child_args *args)
 {
 	/*
 	 * systemd 把 "/" 掛載成 MS_SHARED，掛載事件會在 namespace 之間傳播。
@@ -83,9 +86,15 @@ static int setup_mounts(const struct container_config *cfg)
 		return -1;
 	}
 
-	/* 有指定 rootfs：切換到獨立的根檔案系統（M2）。 */
-	if (cfg->rootfs)
-		return rootfs_enter(cfg->rootfs);
+	/*
+	 * 有指定 rootfs：先把 rootfs（和 --layer）疊成 overlay（M4），再把
+	 * 合併後的目錄當成新的根（M2）。rootfs 本身永遠不會被修改。
+	 */
+	if (args->overlay) {
+		if (overlay_mount(args->overlay) < 0)
+			return -1;
+		return rootfs_enter(args->overlay->merged);
+	}
 
 	/*
 	 * 沒有 rootfs：沿用 host 的檔案系統，只換掉 /proc（M1）。
@@ -148,7 +157,7 @@ static int child_main(void *arg)
 		return MINIBOX_EXIT_FAILURE;
 	}
 
-	if (setup_mounts(cfg) < 0)
+	if (setup_mounts(args) < 0)
 		return MINIBOX_EXIT_FAILURE;
 
 	if (cfg->rootfs && setup_env(cfg) < 0)
@@ -230,34 +239,52 @@ out:
 	return ret;
 }
 
-/* 通知子行程放棄（pipe 讀到 EOF），並回收它。 */
-static void abort_child(pid_t pid, int sync_fd)
+/* 關閉 fd 並把它標成 -1，避免重複關閉。 */
+static void close_fd(int *fd)
 {
-	close(sync_fd);
-	waitpid(pid, NULL, 0);
+	if (*fd >= 0) {
+		close(*fd);
+		*fd = -1;
+	}
 }
 
 int container_run(const struct container_config *cfg)
 {
-	struct child_args args = { .cfg = cfg };
+	struct child_args args = { .cfg = cfg, .sync_fd = { -1, -1 } };
 	int flags = CLONE_NEWUTS | CLONE_NEWPID | CLONE_NEWNS | SIGCHLD;
 	bool use_cgroup = cgroup_limits_enabled(&cfg->limits);
+	bool cgroup_attached = false;
 	char cg_parent[PATH_MAX], cg_path[PATH_MAX];
-	int clone_errno, ret;
+	char id[CONTAINER_ID_LEN + 1];
+	struct overlay overlay;
+	int clone_errno, ret = MINIBOX_EXIT_FAILURE;
 	void *stack;
-	pid_t pid;
+	pid_t pid = -1;
 
 	if (cfg->rootless)
 		flags |= CLONE_NEWUSER;
 
+	if (random_id(id, CONTAINER_ID_LEN) < 0) {
+		log_errno("generate container id");
+		return MINIBOX_EXIT_FAILURE;
+	}
+
+	/* 有 rootfs 就準備 overlay 的目錄；從這裡開始，失敗都要走 out 清理。 */
+	if (cfg->rootfs) {
+		if (overlay_create(cfg->rootfs, cfg->layers, cfg->nlayers,
+				   cfg->rootless, id, &overlay) < 0)
+			return MINIBOX_EXIT_FAILURE;
+		args.overlay = &overlay;
+	}
+
 	/* 在 clone() 之前準備好 cgroup 的父目錄（rootless 時會移動 minibox 自己）。 */
 	if (use_cgroup &&
 	    cgroup_prepare(&cfg->limits, cfg->rootless, cg_parent) < 0)
-		return MINIBOX_EXIT_FAILURE;
+		goto out;
 
 	if (pipe2(args.sync_fd, O_CLOEXEC) < 0) {
 		log_errno("pipe2");
-		return MINIBOX_EXIT_FAILURE;
+		goto out;
 	}
 
 	/* clone() 會讓子行程跑在自己的堆疊上。堆疊往低位址長，所以傳頂端。 */
@@ -265,9 +292,7 @@ int container_run(const struct container_config *cfg)
 		     MAP_PRIVATE | MAP_ANONYMOUS | MAP_STACK, -1, 0);
 	if (stack == MAP_FAILED) {
 		log_errno("mmap child stack");
-		close(args.sync_fd[0]);
-		close(args.sync_fd[1]);
-		return MINIBOX_EXIT_FAILURE;
+		goto out;
 	}
 
 	pid = clone(child_main, (char *)stack + CHILD_STACK_SIZE, flags, &args);
@@ -278,7 +303,7 @@ int container_run(const struct container_config *cfg)
 	 * 所以父行程現在就可以釋放自己這份。
 	 */
 	munmap(stack, CHILD_STACK_SIZE);
-	close(args.sync_fd[0]);
+	close_fd(&args.sync_fd[0]);
 
 	if (pid < 0) {
 		errno = clone_errno;
@@ -286,39 +311,42 @@ int container_run(const struct container_config *cfg)
 		if (clone_errno == EPERM)
 			log_error("hint: run with sudo, or enable unprivileged "
 				  "user namespaces for rootless mode");
-		close(args.sync_fd[1]);
-		return MINIBOX_EXIT_FAILURE;
+		goto out;
 	}
 
-	if (cfg->rootless && write_id_maps(pid) < 0) {
-		abort_child(pid, args.sync_fd[1]);
-		return MINIBOX_EXIT_FAILURE;
-	}
+	if (cfg->rootless && write_id_maps(pid) < 0)
+		goto abort_child;
 
 	/* 子行程還卡在 pipe 上，這時把它移進 cgroup，它執行的每一步都受限制。 */
-	if (use_cgroup &&
-	    cgroup_attach(cg_parent, pid, &cfg->limits, cg_path) < 0) {
-		abort_child(pid, args.sync_fd[1]);
-		return MINIBOX_EXIT_FAILURE;
+	if (use_cgroup) {
+		if (cgroup_attach(cg_parent, pid, &cfg->limits, cg_path) < 0)
+			goto abort_child;
+		cgroup_attached = true;
 	}
 
 	/* 設定完成：放行子行程。 */
 	if (write(args.sync_fd[1], "1", 1) != 1) {
 		log_errno("write sync pipe");
-		abort_child(pid, args.sync_fd[1]);
-		if (use_cgroup)
-			cgroup_destroy(cg_path);
-		return MINIBOX_EXIT_FAILURE;
+		goto abort_child;
 	}
-	close(args.sync_fd[1]);
+	close_fd(&args.sync_fd[1]);
 
 	ret = wait_for_child(pid);
+	if (cgroup_attached && cgroup_oom_killed(cg_path))
+		log_error("container was killed by the OOM killer "
+			  "(memory limit reached)");
+	goto out;
 
-	if (use_cgroup) {
-		if (cgroup_oom_killed(cg_path))
-			log_error("container was killed by the OOM killer "
-				  "(memory limit reached)");
+abort_child:
+	/* 不寫入就關掉 pipe：子行程讀到 EOF 會自己結束，再把它回收。 */
+	close_fd(&args.sync_fd[1]);
+	waitpid(pid, NULL, 0);
+out:
+	close_fd(&args.sync_fd[0]);
+	close_fd(&args.sync_fd[1]);
+	if (cgroup_attached)
 		cgroup_destroy(cg_path);
-	}
+	if (args.overlay)
+		overlay_destroy(args.overlay);
 	return ret;
 }

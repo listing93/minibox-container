@@ -1,10 +1,14 @@
 #include "util.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/random.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 __attribute__((format(printf, 1, 0)))
@@ -92,4 +96,98 @@ int read_file(const char *path, char *buf, size_t size)
 	buf[total] = '\0';
 	close(fd);
 	return (int)total;
+}
+
+int random_id(char *buf, size_t len)
+{
+	static const char hex[] = "0123456789abcdef";
+	unsigned char bytes[32];
+	size_t i, nbytes = (len + 1) / 2;
+
+	if (nbytes > sizeof(bytes)) {
+		errno = EINVAL;
+		return -1;
+	}
+	if (getrandom(bytes, nbytes, 0) != (ssize_t)nbytes)
+		return -1;
+
+	for (i = 0; i < len; i++)
+		buf[i] = hex[(bytes[i / 2] >> ((i % 2) ? 0 : 4)) & 0xf];
+	buf[len] = '\0';
+	return 0;
+}
+
+int mkdir_p(const char *path, mode_t mode)
+{
+	char buf[PATH_MAX];
+	size_t len = strlen(path);
+	char *p;
+
+	if (len == 0 || len >= sizeof(buf)) {
+		errno = ENAMETOOLONG;
+		return -1;
+	}
+	memcpy(buf, path, len + 1);
+
+	/* 依序建立每一層：/a、/a/b、/a/b/c ... */
+	for (p = buf + 1; *p; p++) {
+		if (*p != '/')
+			continue;
+		*p = '\0';
+		if (mkdir(buf, mode) < 0 && errno != EEXIST)
+			return -1;
+		*p = '/';
+	}
+	if (mkdir(buf, mode) < 0 && errno != EEXIST)
+		return -1;
+	return 0;
+}
+
+/* 刪除 parent_fd 底下名為 name 的項目（如果是目錄就遞迴刪除）。 */
+static int remove_tree_at(int parent_fd, const char *name)
+{
+	struct dirent *entry;
+	struct stat st;
+	DIR *dir;
+	int fd, ret = 0;
+
+	/* AT_SYMLINK_NOFOLLOW：symlink 本身當成一般檔案處理，不會刪到它指向的東西 */
+	if (fstatat(parent_fd, name, &st, AT_SYMLINK_NOFOLLOW) < 0)
+		return (errno == ENOENT) ? 0 : -1;
+
+	if (!S_ISDIR(st.st_mode))
+		return unlinkat(parent_fd, name, 0);
+
+	if ((st.st_mode & 0700) != 0700 &&
+	    fchmodat(parent_fd, name, 0700, 0) < 0) {
+		/* 改權限失敗也先繼續，真的進不去的話下面的 openat 會回報 */
+	}
+
+	fd = openat(parent_fd, name,
+		    O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+	if (fd < 0)
+		return -1;
+	dir = fdopendir(fd);
+	if (!dir) {
+		close(fd);
+		return -1;
+	}
+
+	while ((entry = readdir(dir)) != NULL) {
+		if (strcmp(entry->d_name, ".") == 0 ||
+		    strcmp(entry->d_name, "..") == 0)
+			continue;
+		if (remove_tree_at(fd, entry->d_name) < 0)
+			ret = -1;
+	}
+	closedir(dir);
+
+	if (unlinkat(parent_fd, name, AT_REMOVEDIR) < 0)
+		ret = -1;
+	return ret;
+}
+
+int remove_tree(const char *path)
+{
+	return remove_tree_at(AT_FDCWD, path);
 }

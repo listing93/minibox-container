@@ -23,8 +23,8 @@ PID   USER     TIME  COMMAND
 | **M1** | UTS / PID / mount namespace、獨立的 `/proc` | ✅ 完成 |
 | **M2** | 獨立的根檔案系統（`pivot_root` 切換到 Alpine）、最小 `/dev` | ✅ 完成 |
 | **M3** | 用 cgroups v2 限制資源（記憶體、CPU、行程數），支援 rootless | ✅ 完成 |
-| M4 | 用 overlayfs 做 copy-on-write 分層 | ⏳ 下一步 |
-| M5 | 網路：network namespace、veth pair、bridge、NAT | |
+| **M4** | 用 overlayfs 做 copy-on-write 根目錄與分層（`--layer`） | ✅ 完成 |
+| M5 | 網路：network namespace、veth pair、bridge、NAT | ⏳ 下一步 |
 | M6 | `run` / `ps` / `exec` / `stop` 子指令與容器狀態管理 | |
 | 加分 | seccomp、capabilities、從 registry 拉 OCI 映像檔 | |
 
@@ -37,6 +37,7 @@ PID   USER     TIME  COMMAND
 make                                              # 編譯出 build/minibox
 make rootfs                                       # 下載 Alpine 到 rootfs/alpine
 ./build/minibox run --rootfs rootfs/alpine /bin/sh   # 在 Alpine 裡開 shell
+./build/minibox run -r rootfs/alpine -l myapp /bin/sh  # 再疊一層 myapp 目錄
 ./build/minibox run /bin/sh                       # 不指定 rootfs：沿用 host 的檔案系統
 sudo ./build/minibox run ...                      # root 模式；不加 sudo 就是 rootless 模式
 sudo ./build/minibox run -m 64m -c 0.5 -p 50 ...  # 限制記憶體、CPU、行程數
@@ -48,7 +49,8 @@ make test                                         # 執行整合測試
 | 選項 | 說明 |
 |---|---|
 | `-n`, `--hostname NAME` | 容器內的 hostname（預設 `minibox`） |
-| `-r`, `--rootfs DIR` | 用 `DIR` 當容器的根檔案系統 |
+| `-r`, `--rootfs DIR` | 用 `DIR` 當容器的根檔案系統（唯讀，容器的寫入另外存放） |
+| `-l`, `--layer DIR` | 在 rootfs 上面再疊一層唯讀的 `DIR`，可以重複指定，越後面越上層 |
 | `-m`, `--memory SIZE` | 記憶體上限，例如 `64m`、`1g`（同時禁用 swap） |
 | `-c`, `--cpus N` | CPU 上限，例如 `0.5` 代表半顆 CPU |
 | `-p`, `--pids N` | 容器內最多可以有幾個行程 |
@@ -77,6 +79,11 @@ sudo systemctl daemon-reload
 終止時回傳 `128 + N`；指令無法執行時回傳 `126` / `127`；minibox
 本身失敗時回傳 `125`。
 
+使用 `--rootfs` 時，每個容器的寫入會暫存在
+`~/.local/share/minibox/containers/<容器 ID>/`（root 模式是
+`/var/lib/minibox/containers/<容器 ID>/`），容器結束就刪除。可以用環境變數
+`MINIBOX_STATE_DIR` 換到別的位置。
+
 ## 運作原理
 
 ### M1：namespace 與父子行程同步
@@ -93,7 +100,8 @@ clone(CLONE_NEWUTS | CLONE_NEWPID
 write(pipe) ──────────────────────────────► 繼續執行
 waitpid()                                  sethostname()
                                            mount("/", MS_REC | MS_PRIVATE)
-                                           [--rootfs] 切換根目錄（見 M2）
+                                           [--rootfs] 掛載 overlay（見 M4）
+                                                      切換根目錄（見 M2）
                                            [否則] 重新掛載 /proc
                                            execvp(指令)
 ```
@@ -136,8 +144,8 @@ umount2(".", MNT_DETACH)                  拆掉舊根，容器裡再也碰不�
   runc / podman 也是這樣做）。磁碟等其他裝置完全看不到。
 - **乾淨的環境變數。** host 的 `PATH` 等環境變數在容器裡沒有意義，所以換成
   一組預設值（`PATH`、`HOME`、`HOSTNAME`，以及保留 `TERM`）。
-- **目前的限制。** 容器的寫入會直接改到 rootfs 目錄；M4 會用 overlayfs
-  讓 rootfs 保持唯讀、可以被多個容器共用。
+- **rootfs 不會被修改。** 從 M4 開始，容器切換進去的其實是 overlayfs
+  合併後的目錄，寫入都進到每個容器自己的可寫入層（見 M4）。
 
 ### M3：用 cgroups v2 限制資源
 
@@ -164,6 +172,33 @@ root 模式                               rootless 模式（systemd 委派的 sc
 - **用完就清掉。** 容器結束後刪除它的 cgroup 目錄；沒有指定任何限制時
   完全不建立 cgroup。
 
+### M4：overlayfs 與分層
+
+overlayfs 把好幾個目錄疊成一個。下面的層都是唯讀的，容器的所有寫入都
+進到最上面的 `upper`：
+
+```
+merged/    容器看到的根目錄（pivot_root 到這裡）
+  ↑ 合併
+upper/     可寫入層：每個容器一份，容器結束就刪除
+--layer    唯讀層（可以有好幾層，越後面越上層）
+--rootfs   最底層的唯讀層（例如 Alpine）
+```
+
+- **讀檔**從最上層往下找；**改檔**先把下層的檔案複製到 `upper` 再改
+  （copy-up）；**刪檔**在 `upper` 放一個 whiteout（裝置號碼 0/0 的字元
+  裝置）把下層的檔案遮住。所以 rootfs 永遠保持原樣，可以讓很多容器同時
+  共用，Docker 映像檔的分層也是同一個原理。
+- **rootless 的 overlayfs。** Linux 5.11 起可以在 user namespace 裡掛載
+  overlayfs。真正的 root 用 `trusted.*` xattr 記錄目錄狀態，一般使用者寫
+  不了，所以 rootless 模式要加 `userxattr` 選項改用 `user.*` xattr。
+- **清理的陷阱。** overlayfs 會在 `work/` 裡建一個權限 `000` 的目錄，
+  連 `rm -rf` 都刪不掉。minibox 的清理函式會先把權限改回來，而且不會
+  跟著 symlink 走，避免容器在 `upper` 裡放 symlink 誘導它刪到別的地方。
+- **每次執行都是乾淨的。** 每個容器有一個隨機的 12 碼 ID 和自己的
+  `upper`，同時執行的容器互不影響；不管正常結束、失敗或指令找不到，
+  都會刪掉暫存目錄。
+
 ## 專案結構
 
 ```
@@ -171,9 +206,11 @@ src/main.c              命令列解析與子指令
 src/container.c         namespace、clone()、父子行程同步
 src/rootfs.c            pivot_root、/proc、/dev（M2）
 src/cgroup.c            cgroups v2 資源限制（M3）
-src/util.c              錯誤訊息與小工具函式
+src/overlay.c           overlayfs 與分層（M4）
+src/util.c              錯誤訊息、檔案與目錄的小工具函式
 scripts/get-rootfs.sh   下載並驗證 Alpine minirootfs
 tests/test_m1.sh        M1 整合測試
 tests/test_m2.sh        M2 整合測試（需要先 make rootfs）
 tests/test_m3.sh        M3 整合測試（rootless 模式會用 systemd-run）
+tests/test_m4.sh        M4 整合測試（需要先 make rootfs）
 ```

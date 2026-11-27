@@ -87,14 +87,7 @@ check "rootfs 不存在時回傳 125" "125" \
 check "rootfs 不是目錄時回傳 125" "125" \
 	"$("$BIN" run --rootfs /etc/hostname true 2>/dev/null; echo $?)"
 
-echo "寫入行為與 host"
-written="written-by-container-$$"
-run_in touch "/tmp/$written"
-# 目前容器直接寫進 rootfs 目錄；M4 會用 overlayfs 讓 rootfs 保持乾淨
-check "容器內的寫入會直接改到 rootfs（M4 會改善）" "yes" \
-	"$([ -e "$ROOTFS/tmp/$written" ] && echo yes || echo no)"
-rm -f "$ROOTFS/tmp/$written"
-
+echo "host 不受影響"
 check "容器裡的掛載不會出現在 host 上" "0" \
 	"$(grep -c "$rootfs_abs" /proc/self/mountinfo)"
 check "host 的 /proc 沒有被動到" "$host_init" "$(cat /proc/1/comm)"
