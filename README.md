@@ -22,8 +22,8 @@ PID   USER     TIME  COMMAND
 |---|---|---|
 | **M1** | UTS / PID / mount namespace、獨立的 `/proc` | ✅ 完成 |
 | **M2** | 獨立的根檔案系統（`pivot_root` 切換到 Alpine）、最小 `/dev` | ✅ 完成 |
-| M3 | 用 cgroups v2 限制資源（記憶體、CPU、行程數） | ⏳ 下一步 |
-| M4 | 用 overlayfs 做 copy-on-write 分層 | |
+| **M3** | 用 cgroups v2 限制資源（記憶體、CPU、行程數），支援 rootless | ✅ 完成 |
+| M4 | 用 overlayfs 做 copy-on-write 分層 | ⏳ 下一步 |
 | M5 | 網路：network namespace、veth pair、bridge、NAT | |
 | M6 | `run` / `ps` / `exec` / `stop` 子指令與容器狀態管理 | |
 | 加分 | seccomp、capabilities、從 registry 拉 OCI 映像檔 | |
@@ -39,6 +39,7 @@ make rootfs                                       # 下載 Alpine 到 rootfs/alp
 ./build/minibox run --rootfs rootfs/alpine /bin/sh   # 在 Alpine 裡開 shell
 ./build/minibox run /bin/sh                       # 不指定 rootfs：沿用 host 的檔案系統
 sudo ./build/minibox run ...                      # root 模式；不加 sudo 就是 rootless 模式
+sudo ./build/minibox run -m 64m -c 0.5 -p 50 ...  # 限制記憶體、CPU、行程數
 make test                                         # 執行整合測試
 ```
 
@@ -48,6 +49,29 @@ make test                                         # 執行整合測試
 |---|---|
 | `-n`, `--hostname NAME` | 容器內的 hostname（預設 `minibox`） |
 | `-r`, `--rootfs DIR` | 用 `DIR` 當容器的根檔案系統 |
+| `-m`, `--memory SIZE` | 記憶體上限，例如 `64m`、`1g`（同時禁用 swap） |
+| `-c`, `--cpus N` | CPU 上限，例如 `0.5` 代表半顆 CPU |
+| `-p`, `--pids N` | 容器內最多可以有幾個行程 |
+
+### rootless 模式的資源限制
+
+非 root 使用者不能修改系統的 cgroup，要透過 systemd 取得一個「委派」給
+自己的 cgroup：
+
+```sh
+systemd-run --user --scope -p Delegate=yes ./build/minibox run -m 64m -p 50 /bin/sh
+```
+
+Ubuntu 22.04 的 systemd 預設只委派 `memory` 和 `pids` 給一般使用者，所以
+rootless 模式下 `--cpus` 會回報錯誤。想要 rootless 也能限制 CPU，可以
+（用 sudo）加上這個設定，然後登出再登入：
+
+```sh
+sudo mkdir -p /etc/systemd/system/user@.service.d
+printf '[Service]\nDelegate=cpu cpuset io memory pids\n' |
+	sudo tee /etc/systemd/system/user@.service.d/delegate.conf
+sudo systemctl daemon-reload
+```
 
 結束碼沿用 shell 和 docker 的慣例：回傳指令本身的結束碼；被訊號 `N`
 終止時回傳 `128 + N`；指令無法執行時回傳 `126` / `127`；minibox
@@ -65,6 +89,7 @@ clone(CLONE_NEWUTS | CLONE_NEWPID
       | CLONE_NEWNS [| CLONE_NEWUSER]) ──► child_main()
                                            prctl(PR_SET_PDEATHSIG, SIGKILL)
 [rootless] 寫入 uid_map / gid_map          read(pipe) 阻塞等待
+[有限制] 移進 cgroup（見 M3）
 write(pipe) ──────────────────────────────► 繼續執行
 waitpid()                                  sethostname()
                                            mount("/", MS_REC | MS_PRIVATE)
@@ -114,14 +139,41 @@ umount2(".", MNT_DETACH)                  拆掉舊根，容器裡再也碰不�
 - **目前的限制。** 容器的寫入會直接改到 rootfs 目錄；M4 會用 overlayfs
   讓 rootfs 保持唯讀、可以被多個容器共用。
 
+### M3：用 cgroups v2 限制資源
+
+cgroups v2 是掛在 `/sys/fs/cgroup` 的一棵目錄樹。建一個目錄就是建一個
+cgroup，寫入 `memory.max`、`cpu.max`、`pids.max` 就是設定限制，把 PID
+寫進 `cgroup.procs` 就是把行程放進去。
+
+```
+root 模式                               rootless 模式（systemd 委派的 scope）
+/sys/fs/cgroup/                         .../run-xxxx.scope/   subtree_control: +memory +pids
+└── minibox/   subtree_control: ...     ├── supervisor/       minibox 自己
+    └── <pid>/ memory.max ...           └── <pid>/            容器：memory.max、pids.max
+```
+
+- **先放進 cgroup，再放行。** 子行程還卡在同步 pipe 上時，父行程就把它
+  移進 cgroup，所以容器從第一個指令開始就受到限制。
+- **「內部行程限制」。** cgroup 一旦把 controller 開放給子 cgroup，自己就
+  不能再有行程。rootless 模式下 minibox 本來就待在 scope 裡，所以要先把
+  自己移到 `supervisor` 這個葉節點，scope 才能開啟 controller。
+- **controller 要一層一層開。** 子 cgroup 要用 `memory`，路徑上每一層的
+  `cgroup.subtree_control` 都要先開啟 `+memory`。
+- **記憶體上限禁用 swap。** 同時把 `memory.swap.max` 設成 0，超過上限就
+  直接被 OOM killer 終止，minibox 會從 `memory.events` 看出原因並提示。
+- **用完就清掉。** 容器結束後刪除它的 cgroup 目錄；沒有指定任何限制時
+  完全不建立 cgroup。
+
 ## 專案結構
 
 ```
 src/main.c              命令列解析與子指令
 src/container.c         namespace、clone()、父子行程同步
 src/rootfs.c            pivot_root、/proc、/dev（M2）
+src/cgroup.c            cgroups v2 資源限制（M3）
 src/util.c              錯誤訊息與小工具函式
 scripts/get-rootfs.sh   下載並驗證 Alpine minirootfs
 tests/test_m1.sh        M1 整合測試
 tests/test_m2.sh        M2 整合測試（需要先 make rootfs）
+tests/test_m3.sh        M3 整合測試（rootless 模式會用 systemd-run）
 ```

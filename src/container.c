@@ -10,6 +10,7 @@
  *                                            關閉 pipe 的寫入端
  *                                            prctl(PR_SET_PDEATHSIG)
  *   [rootless] 寫入 uid_map / gid_map        read() 阻塞等待 ...
+ *   [有限制] 移進 cgroup（cgroup.c）
  *   寫 1 個 byte 到 pipe ----------------->  ... read() 返回：開始！
  *   忽略 SIGINT / SIGQUIT                    sethostname()
  *   waitpid()                                把 "/" 設成 private
@@ -27,6 +28,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <sched.h>
 #include <signal.h>
 #include <stdio.h>
@@ -239,12 +241,19 @@ int container_run(const struct container_config *cfg)
 {
 	struct child_args args = { .cfg = cfg };
 	int flags = CLONE_NEWUTS | CLONE_NEWPID | CLONE_NEWNS | SIGCHLD;
-	int clone_errno;
+	bool use_cgroup = cgroup_limits_enabled(&cfg->limits);
+	char cg_parent[PATH_MAX], cg_path[PATH_MAX];
+	int clone_errno, ret;
 	void *stack;
 	pid_t pid;
 
 	if (cfg->rootless)
 		flags |= CLONE_NEWUSER;
+
+	/* 在 clone() 之前準備好 cgroup 的父目錄（rootless 時會移動 minibox 自己）。 */
+	if (use_cgroup &&
+	    cgroup_prepare(&cfg->limits, cfg->rootless, cg_parent) < 0)
+		return MINIBOX_EXIT_FAILURE;
 
 	if (pipe2(args.sync_fd, O_CLOEXEC) < 0) {
 		log_errno("pipe2");
@@ -286,13 +295,30 @@ int container_run(const struct container_config *cfg)
 		return MINIBOX_EXIT_FAILURE;
 	}
 
+	/* 子行程還卡在 pipe 上，這時把它移進 cgroup，它執行的每一步都受限制。 */
+	if (use_cgroup &&
+	    cgroup_attach(cg_parent, pid, &cfg->limits, cg_path) < 0) {
+		abort_child(pid, args.sync_fd[1]);
+		return MINIBOX_EXIT_FAILURE;
+	}
+
 	/* 設定完成：放行子行程。 */
 	if (write(args.sync_fd[1], "1", 1) != 1) {
 		log_errno("write sync pipe");
 		abort_child(pid, args.sync_fd[1]);
+		if (use_cgroup)
+			cgroup_destroy(cg_path);
 		return MINIBOX_EXIT_FAILURE;
 	}
 	close(args.sync_fd[1]);
 
-	return wait_for_child(pid);
+	ret = wait_for_child(pid);
+
+	if (use_cgroup) {
+		if (cgroup_oom_killed(cg_path))
+			log_error("container was killed by the OOM killer "
+				  "(memory limit reached)");
+		cgroup_destroy(cg_path);
+	}
+	return ret;
 }
