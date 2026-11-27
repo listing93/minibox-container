@@ -181,8 +181,10 @@ monitor=$(ps -o ppid= -p "$victim" | tr -d ' ')
 kill -KILL "$monitor"
 wait_until is_dead victim
 check "ps 顯示 dead" "dead" "$(status_of victim)"
-check "容器也跟著結束（PDEATHSIG）" "no" \
-	"$(kill -0 "$victim" 2>/dev/null && echo yes || echo no)"
+# SIGKILL 送出後，容器還要一點時間才會結束、被回收（kill -0 對 zombie 也會成功）
+victim_gone() { ! kill -0 "$victim" 2>/dev/null; }
+check "容器也跟著結束（PDEATHSIG）" "yes" \
+	"$(wait_until victim_gone && echo yes || echo no)"
 mb rm victim >/dev/null
 check "rm 可以清理 dead 的容器" "0" "$(leftovers)"
 

@@ -57,4 +57,11 @@ int proc_stat(pid_t pid, char *state, unsigned long long *starttime);
 /* 睡 ms 毫秒。 */
 void sleep_ms(long ms);
 
+/*
+ * overlayfs 要不要用 user.* xattr（userxattr 選項）。trusted.* xattr 只有
+ * 最外層 user namespace 的 root 能寫，所以 rootless 模式、或是以 root 身分
+ * 跑在別的 user namespace 裡（例如另一個容器、unshare 沙盒）都要用 user.*。
+ */
+bool overlay_userxattr(bool rootless);
+
 #endif /* MINIBOX_UTIL_H */

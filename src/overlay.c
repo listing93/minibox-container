@@ -82,10 +82,11 @@ static int build_options(struct overlay *ov, const char *rootfs,
 
 	/*
 	 * overlayfs 用 xattr 記錄「這個目錄被整個換掉了」之類的資訊。
-	 * 預設用 trusted.* xattr，只有真正的 root 能寫；rootless 模式改用
-	 * user.* xattr（kernel 5.11 以上支援）。
+	 * 預設用 trusted.* xattr，只有真正的 root 能寫；rootless 模式（或在
+	 * 別的 user namespace 裡）改用 user.* xattr（kernel 5.11 以上支援）。
+	 * 映像檔的 layer 解開時也用同一種（見 tar.c 的 opaque 目錄）。
 	 */
-	if (rootless && append(opt, size, ",userxattr") < 0)
+	if (overlay_userxattr(rootless) && append(opt, size, ",userxattr") < 0)
 		return -1;
 	return 0;
 }

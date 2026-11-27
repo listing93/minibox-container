@@ -10,11 +10,15 @@
  *   logs  印出背景容器的 log 檔
  *   stop  送 SIGTERM 給容器的 PID 1，逾時再送 SIGKILL，等監控行程清理完
  *   rm    刪除已經結束的容器（-f：先用 SIGKILL 停掉）
+ *
+ * 映像檔的 pull、images、rmi 只是 image.c 的薄包裝。
  */
 #include "commands.h"
 #include "cgroup.h"
 #include "container.h"
+#include "image.h"
 #include "network.h"
+#include "registry.h"
 #include "state.h"
 #include "util.h"
 
@@ -550,5 +554,168 @@ int cmd_rm(int argc, char **argv)
 		}
 		puts(argv[optind]);
 	}
+	return ret;
+}
+
+/* ------------------------------------------------------------------------ */
+/* pull、images、rmi                                                         */
+/* ------------------------------------------------------------------------ */
+
+/* 只有 -h / --help 的子指令共用的選項解析。回傳 -1 表示繼續執行。 */
+static int parse_help_only(int argc, char **argv, void (*usage)(FILE *))
+{
+	static const struct option opts[] = {
+		HELP_OPTION,
+		{ NULL, 0, NULL, 0 },
+	};
+	int opt;
+
+	while ((opt = getopt_long(argc, argv, "+h", opts, NULL)) != -1) {
+		if (opt == 'h') {
+			usage(stdout);
+			return 0;
+		}
+		usage(stderr);
+		return 2;
+	}
+	return -1;
+}
+
+static void pull_usage(FILE *out)
+{
+	fprintf(out,
+		"Usage:\n"
+		"  minibox pull <image>\n"
+		"\n"
+		"Download an image from a registry, for example:\n"
+		"  minibox pull alpine\n"
+		"  minibox pull python:3.12-alpine\n"
+		"  minibox pull ghcr.io/<owner>/<image>:<tag>\n"
+		"  minibox pull alpine@sha256:<digest>\n");
+}
+
+int cmd_pull(int argc, char **argv)
+{
+	int ret = parse_help_only(argc, argv, pull_usage);
+
+	if (ret >= 0)
+		return ret;
+	if (argc - optind != 1) {
+		log_error("pull: need exactly one image");
+		pull_usage(stderr);
+		return 2;
+	}
+	return image_pull(rootless(), argv[optind], stdout) == 0 ? 0 : 1;
+}
+
+static void images_usage(FILE *out)
+{
+	fprintf(out,
+		"Usage:\n"
+		"  minibox images [-q]\n"
+		"\n"
+		"List downloaded images. SIZE is the compressed (download) size.\n"
+		"\n"
+		"Options:\n"
+		"  -q, --quiet   only print image names\n"
+		"  -h, --help    show this help\n");
+}
+
+#define IMAGES_FORMAT "%-36s  %-16s  %-12.12s  %-16s  %s\n"
+
+/* docker 習慣的寫法：docker.io/library/alpine → alpine */
+static void short_repo(const struct image_ref *ref, char *out, size_t size)
+{
+	if (strcmp(ref->domain, "docker.io") == 0) {
+		if (strncmp(ref->repo, "library/", 8) == 0)
+			snprintf(out, size, "%s", ref->repo + 8);
+		else
+			snprintf(out, size, "%s", ref->repo);
+	} else {
+		snprintf(out, size, "%s/%s", ref->domain, ref->repo);
+	}
+}
+
+int cmd_images(int argc, char **argv)
+{
+	static const struct option opts[] = {
+		{ "quiet", no_argument, NULL, 'q' },
+		HELP_OPTION,
+		{ NULL, 0, NULL, 0 },
+	};
+	char repo[IMAGE_NAME_MAX], age[32], size[32];
+	struct image_ref ref;
+	struct image *list;
+	bool quiet = false;
+	size_t n, i;
+	int opt;
+
+	while ((opt = getopt_long(argc, argv, "+qh", opts, NULL)) != -1) {
+		switch (opt) {
+		case 'q':
+			quiet = true;
+			break;
+		case 'h':
+			images_usage(stdout);
+			return 0;
+		default:
+			images_usage(stderr);
+			return 2;
+		}
+	}
+	if (image_list(rootless(), &list, &n) < 0)
+		return 1;
+
+	if (!quiet)
+		printf(IMAGES_FORMAT, "REPOSITORY", "TAG", "IMAGE ID", "CREATED",
+		       "SIZE");
+	for (i = 0; i < n; i++) {
+		if (quiet) {
+			puts(list[i].name);
+			continue;
+		}
+		if (ref_parse(list[i].name, &ref) < 0)
+			continue;
+		short_repo(&ref, repo, sizeof(repo));
+		if (list[i].created)
+			format_age(list[i].created, age, sizeof(age));
+		else
+			snprintf(age, sizeof(age), "-");
+		snprintf(size, sizeof(size), "%.1f MB",
+			 (double)list[i].size / (1024 * 1024));
+		/* IMAGE ID 是設定檔 digest 的前 12 碼（去掉 "sha256:"） */
+		printf(IMAGES_FORMAT, repo, ref.tag[0] ? ref.tag : "<none>",
+		       list[i].config + 7, age, size);
+	}
+	image_free_list(list, n);
+	return 0;
+}
+
+static void rmi_usage(FILE *out)
+{
+	fprintf(out,
+		"Usage:\n"
+		"  minibox rmi <image>...\n"
+		"\n"
+		"Remove images. Layers that no other image uses are deleted.\n"
+		"An image used by a container (even a stopped one) cannot be\n"
+		"removed until the container is removed.\n");
+}
+
+int cmd_rmi(int argc, char **argv)
+{
+	int ret = parse_help_only(argc, argv, rmi_usage);
+
+	if (ret >= 0)
+		return ret;
+	if (optind >= argc) {
+		log_error("rmi: need at least one image");
+		rmi_usage(stderr);
+		return 2;
+	}
+	ret = 0;
+	for (; optind < argc; optind++)
+		if (image_remove(rootless(), argv[optind]) < 0)
+			ret = 1;
 	return ret;
 }

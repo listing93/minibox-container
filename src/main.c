@@ -3,15 +3,17 @@
  *
  * 用法：
  *   minibox run [-d] [--name NAME] [--rm] [--hostname NAME]
- *               [--rootfs DIR [--layer DIR]...]
+ *               [--image IMAGE [--entrypoint CMD] | --rootfs DIR] [--layer DIR]...
  *               [--memory SIZE] [--cpus N] [--pids N]
  *               [--net none|host|bridge] [--cap-add CAP] [--cap-drop CAP]
  *               [--security-opt OPT] <command> [args...]
  *   minibox ps | exec | logs | stop | rm ...（見 commands.c）
+ *   minibox pull | images | rmi ...（見 commands.c、image.c）
  */
 #include "caps.h"
 #include "commands.h"
 #include "container.h"
+#include "image.h"
 #include "security.h"
 #include "util.h"
 
@@ -22,6 +24,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -36,6 +39,8 @@ enum {
 	OPT_CAP_ADD,
 	OPT_CAP_DROP,
 	OPT_SECURITY_OPT,
+	OPT_IMAGE,
+	OPT_ENTRYPOINT,
 };
 
 static void usage(FILE *out)
@@ -54,6 +59,12 @@ static void usage(FILE *out)
 		"                     stop running containers\n"
 		"  minibox rm [-f] <container>...\n"
 		"                     remove stopped containers\n"
+		"  minibox pull <image>\n"
+		"                     download an image from a registry\n"
+		"  minibox images [-q]\n"
+		"                     list downloaded images\n"
+		"  minibox rmi <image>...\n"
+		"                     remove images\n"
 		"\n"
 		"<container> is a container name, ID, or a unique prefix of "
 		"an ID.\n"
@@ -66,10 +77,17 @@ static void run_usage(FILE *out)
 	fprintf(out,
 		"Usage:\n"
 		"  minibox run [options] <command> [args...]\n"
+		"  minibox run [options] --image <image> [args...]\n"
 		"\n"
 		"Run <command> in new UTS, PID and mount namespaces.\n"
 		"\n"
 		"Options:\n"
+		"      --image IMAGE     run an image, e.g. alpine or"
+		" python:3.12-alpine;\n"
+		"                        it is pulled first if needed. args"
+		" replace the\n"
+		"                        image's default command (CMD)\n"
+		"      --entrypoint CMD  replace the image's ENTRYPOINT\n"
 		"  -d, --detach          run in the background and print the"
 		" container ID;\n"
 		"                        the output goes to 'minibox logs'\n"
@@ -286,6 +304,9 @@ static int run_detached(struct container_config *cfg)
 	}
 
 	close(sv[1]);
+	/* 映像檔倉庫的鎖交給監控行程，它建好容器紀錄後會放開 */
+	if (cfg->image_lock_fd >= 0)
+		close(cfg->image_lock_fd);
 	if (read_full(sv[0], id, CONTAINER_ID_LEN) == CONTAINER_ID_LEN) {
 		close(sv[0]);
 		id[CONTAINER_ID_LEN] = '\0';
@@ -301,6 +322,99 @@ static int run_detached(struct container_config *cfg)
 	if (WIFEXITED(status) && WEXITSTATUS(status) != 0)
 		return WEXITSTATUS(status);
 	return MINIBOX_EXIT_FAILURE;
+}
+
+/*
+ * --image：找到映像檔（本機沒有就先下載，和 docker run 一樣），把它的
+ * layer、預設指令、環境變數和工作目錄填進 cfg。
+ *
+ *   layer      映像檔的第一層當 rootfs，其他的由下往上疊，--layer 再疊在最上面
+ *   指令       ENTRYPOINT + 使用者給的參數；沒給參數就用映像檔的 CMD
+ *
+ * 成功時 cfg 裡的指標指向 img 的內容，img 要活到容器結束。
+ */
+static int prepare_image(struct container_config *cfg, const char *name,
+			 const char *entrypoint, char **args,
+			 const char *const *user_layers, int nuser,
+			 struct image *img)
+{
+	char *entry_override[2] = { (char *)entrypoint, NULL };
+	char *const *entry, *const *rest;
+	char **cmd;
+	int lock, i, n = 0;
+
+	lock = image_lock(cfg->rootless, LOCK_SH);
+	if (lock < 0)
+		return -1;
+	if (image_load(cfg->rootless, name, img) < 0) {
+		if (errno != ENOENT)
+			goto fail;
+		close(lock);
+		fprintf(stderr, "Unable to find image '%s' locally\n", name);
+		if (image_pull(cfg->rootless, name, stderr) < 0)
+			return -1;
+		lock = image_lock(cfg->rootless, LOCK_SH);
+		if (lock < 0)
+			return -1;
+		if (image_load(cfg->rootless, name, img) < 0) {
+			log_error("image %s disappeared right after pulling it",
+				  name);
+			goto fail;
+		}
+	}
+
+	if (img->nlayers - 1 + nuser > CONTAINER_MAX_LAYERS) {
+		log_error("too many layers (%d in the image, max %d in total)",
+			  img->nlayers, CONTAINER_MAX_LAYERS + 1);
+		goto fail;
+	}
+	cfg->rootfs = img->layers[0];
+	for (i = 1; i < img->nlayers; i++)
+		cfg->layers[cfg->nlayers++] = img->layers[i];
+	for (i = 0; i < nuser; i++)
+		cfg->layers[cfg->nlayers++] = user_layers[i];
+
+	/* --entrypoint "" 代表不要映像檔的 ENTRYPOINT */
+	if (entrypoint)
+		entry = entrypoint[0] ? entry_override : NULL;
+	else
+		entry = img->entrypoint;
+	rest = args[0] ? args : img->cmd;
+	for (i = 0; entry && entry[i]; i++)
+		n++;
+	for (i = 0; rest && rest[i]; i++)
+		n++;
+	if (n == 0) {
+		log_error("run: no command given, and the image has no default "
+			  "command");
+		goto fail;
+	}
+	cmd = calloc((size_t)n + 1, sizeof(*cmd));
+	if (!cmd) {
+		log_errno("calloc");
+		goto fail;
+	}
+	n = 0;
+	for (i = 0; entry && entry[i]; i++)
+		cmd[n++] = entry[i];
+	for (i = 0; rest && rest[i]; i++)
+		cmd[n++] = rest[i];
+
+	cfg->argv = cmd;
+	cfg->env = img->env;
+	cfg->workdir = img->workdir;
+	cfg->image = img->manifest;
+	cfg->image_lock_fd = lock;
+
+	if (img->user && strcmp(img->user, "root") != 0 &&
+	    strcmp(img->user, "0") != 0 && strcmp(img->user, "0:0") != 0)
+		log_error("warning: the image wants to run as user \"%s\", but "
+			  "minibox runs everything as root", img->user);
+	return 0;
+
+fail:
+	close(lock);
+	return -1;
 }
 
 static int cmd_run(int argc, char **argv)
@@ -319,6 +433,8 @@ static int cmd_run(int argc, char **argv)
 		{ "cap-add",  required_argument, NULL, OPT_CAP_ADD },
 		{ "cap-drop", required_argument, NULL, OPT_CAP_DROP },
 		{ "security-opt", required_argument, NULL, OPT_SECURITY_OPT },
+		{ "image",    required_argument, NULL, OPT_IMAGE },
+		{ "entrypoint", required_argument, NULL, OPT_ENTRYPOINT },
 		{ "help",     no_argument,       NULL, 'h' },
 		{ NULL, 0, NULL, 0 },
 	};
@@ -326,11 +442,16 @@ static int cmd_run(int argc, char **argv)
 		.hostname = DEFAULT_HOSTNAME,
 		.rootless = (geteuid() != 0),
 		.ready_fd = -1,
+		.image_lock_fd = -1,
 	};
-	const char *rootfs_arg = NULL;
+	const char *rootfs_arg = NULL, *image_arg = NULL, *entrypoint = NULL;
 	const char *layer_args[CONTAINER_MAX_LAYERS];
+	const char *user_layers[CONTAINER_MAX_LAYERS];
 	uint64_t cap_add = 0, cap_drop = 0;
-	int opt, i;
+	struct image img;
+	int opt, i, nuser = 0, ret;
+
+	memset(&img, 0, sizeof(img));
 
 	security_defaults(&cfg.security);
 
@@ -362,12 +483,18 @@ static int cmd_run(int argc, char **argv)
 			rootfs_arg = optarg;
 			break;
 		case 'l':
-			if (cfg.nlayers >= CONTAINER_MAX_LAYERS) {
+			if (nuser >= CONTAINER_MAX_LAYERS) {
 				log_error("too many --layer options (max %d)",
 					  CONTAINER_MAX_LAYERS);
 				return 2;
 			}
-			layer_args[cfg.nlayers++] = optarg;
+			layer_args[nuser++] = optarg;
+			break;
+		case OPT_IMAGE:
+			image_arg = optarg;
+			break;
+		case OPT_ENTRYPOINT:
+			entrypoint = optarg;
 			break;
 		case 'm':
 			if (parse_size(optarg, &cfg.limits.memory_bytes) < 0) {
@@ -418,7 +545,8 @@ static int cmd_run(int argc, char **argv)
 		}
 	}
 
-	if (optind >= argc) {
+	/* 有 --image 時指令可以省略（用映像檔的預設指令） */
+	if (optind >= argc && !image_arg) {
 		log_error("run: missing command");
 		run_usage(stderr);
 		return 2;
@@ -426,25 +554,41 @@ static int cmd_run(int argc, char **argv)
 	cfg.argv = &argv[optind];
 	cfg.security.caps = caps_resolve(cap_add, cap_drop);
 
-	if (cfg.nlayers > 0 && !rootfs_arg) {
-		log_error("run: --layer requires --rootfs");
+	if (image_arg && rootfs_arg) {
+		log_error("run: use either --image or --rootfs, not both");
+		return 2;
+	}
+	if (entrypoint && !image_arg) {
+		log_error("run: --entrypoint requires --image");
+		return 2;
+	}
+	if (nuser > 0 && !rootfs_arg && !image_arg) {
+		log_error("run: --layer requires --rootfs or --image");
 		return 2;
 	}
 
-	if (rootfs_arg) {
-		cfg.rootfs = resolve_dir("rootfs", rootfs_arg);
-		if (!cfg.rootfs)
+	for (i = 0; i < nuser; i++) {
+		user_layers[i] = resolve_dir("layer", layer_args[i]);
+		if (!user_layers[i])
 			return MINIBOX_EXIT_FAILURE;
 	}
-	for (i = 0; i < cfg.nlayers; i++) {
-		cfg.layers[i] = resolve_dir("layer", layer_args[i]);
-		if (!cfg.layers[i])
+	if (image_arg) {
+		if (prepare_image(&cfg, image_arg, entrypoint, &argv[optind],
+				  user_layers, nuser, &img) < 0)
 			return MINIBOX_EXIT_FAILURE;
+	} else {
+		if (rootfs_arg) {
+			cfg.rootfs = resolve_dir("rootfs", rootfs_arg);
+			if (!cfg.rootfs)
+				return MINIBOX_EXIT_FAILURE;
+		}
+		for (i = 0; i < nuser; i++)
+			cfg.layers[cfg.nlayers++] = user_layers[i];
 	}
 
-	if (cfg.detach)
-		return run_detached(&cfg);
-	return container_run(&cfg);
+	ret = cfg.detach ? run_detached(&cfg) : container_run(&cfg);
+	image_free(&img);
+	return ret;
 }
 
 int main(int argc, char **argv)
@@ -459,6 +603,9 @@ int main(int argc, char **argv)
 		{ "logs", cmd_logs },
 		{ "stop", cmd_stop },
 		{ "rm", cmd_rm },
+		{ "pull", cmd_pull },
+		{ "images", cmd_images },
+		{ "rmi", cmd_rmi },
 	};
 	size_t i;
 

@@ -252,6 +252,20 @@ int proc_stat(pid_t pid, char *state, unsigned long long *starttime)
 	return 0;
 }
 
+bool overlay_userxattr(bool rootless)
+{
+	unsigned long inside, outside, count;
+	char buf[256];
+
+	if (rootless)
+		return true;
+	/* 最外層的 user namespace：uid_map 是 "0 0 4294967295" 這一行 */
+	if (read_file("/proc/self/uid_map", buf, sizeof(buf)) < 0 ||
+	    sscanf(buf, "%lu %lu %lu", &inside, &outside, &count) != 3)
+		return false;
+	return !(inside == 0 && outside == 0 && count == 4294967295UL);
+}
+
 void sleep_ms(long ms)
 {
 	struct timespec ts = { .tv_sec = ms / 1000,

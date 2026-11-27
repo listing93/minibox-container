@@ -36,6 +36,7 @@
  * 指令真的開始執行了，才把容器 ID 交給前景的 minibox。
  */
 #include "container.h"
+#include "image.h"
 #include "network.h"
 #include "overlay.h"
 #include "rootfs.h"
@@ -88,26 +89,49 @@ static void close_fd(int *fd)
 
 /*
  * 使用獨立 rootfs 時，host 的環境變數（例如 PATH 裡的 /snap/bin）在容器裡
- * 沒有意義，所以換成一組乾淨的預設值，做法和 docker 類似。只保留 TERM，
- * 讓 vi、clear 這類程式知道終端機的類型。
+ * 沒有意義，所以換成一組乾淨的值，做法和 docker 類似：
+ *
+ *   1. 映像檔設定裡的環境變數（--image，例如 PATH、LANG、PYTHON_VERSION）
+ *   2. 映像檔沒有設定的話，PATH 和 HOME 用預設值
+ *   3. HOSTNAME 一定是容器的 hostname；保留 TERM，讓 vi、clear 這類程式
+ *      知道終端機的類型
  */
-static int setup_env(const char *hostname)
+static int setup_env(const char *hostname, char *const *image_env)
 {
 	const char *term = getenv("TERM");
 	char *term_copy = term ? strdup(term) : NULL;
+	char *const *e;
 
 	if (clearenv() != 0) {
 		log_error("clearenv failed");
 		return -1;
 	}
-	if (setenv("PATH", CONTAINER_PATH, 1) < 0 ||
-	    setenv("HOME", "/root", 1) < 0 ||
+	for (e = image_env; e && *e; e++) {
+		/* putenv 直接使用這個字串；反正馬上就要 exec 了 */
+		if (strchr(*e, '=') > *e && putenv(*e) != 0) {
+			log_errno("putenv");
+			return -1;
+		}
+	}
+	if (setenv("PATH", CONTAINER_PATH, 0) < 0 ||
+	    setenv("HOME", "/root", 0) < 0 ||
 	    setenv("HOSTNAME", hostname, 1) < 0 ||
 	    (term_copy && setenv("TERM", term_copy, 1) < 0)) {
 		log_errno("setenv");
 		return -1;
 	}
 	return 0;
+}
+
+/* 映像檔的工作目錄（WORKDIR）；不存在就建立，和 docker 一樣 */
+static int enter_workdir(const char *dir)
+{
+	if (chdir(dir) == 0)
+		return 0;
+	if (errno == ENOENT && mkdir_p(dir, 0755) == 0 && chdir(dir) == 0)
+		return 0;
+	log_errno("child: working directory \"%s\"", dir);
+	return -1;
 }
 
 /* ------------------------------------------------------------------------ */
@@ -203,7 +227,9 @@ static int child_main(struct child_args *args)
 	if (args->overlay && network_write_etc(args->net, cfg->hostname) < 0)
 		return MINIBOX_EXIT_FAILURE;
 
-	if (cfg->rootfs && setup_env(cfg->hostname) < 0)
+	if (cfg->rootfs && setup_env(cfg->hostname, cfg->env) < 0)
+		return MINIBOX_EXIT_FAILURE;
+	if (cfg->workdir && enter_workdir(cfg->workdir) < 0)
 		return MINIBOX_EXIT_FAILURE;
 
 	/* 最後一步：拿掉不需要的權限。在這之後就不能再 mount 或 sethostname 了 */
@@ -439,8 +465,15 @@ int container_run(const struct container_config *cfg)
 	st.autoremove = cfg->autoremove;
 	st.rootfs = (cfg->rootfs != NULL);
 	st.security = cfg->security;
-	if (state_create(cfg->rootless, &st) < 0)
+	if (cfg->image)
+		snprintf(st.image, sizeof(st.image), "%s", cfg->image);
+	ret = state_create(cfg->rootless, &st);
+	/* 紀錄裡已經寫了映像檔，rmi 會看到，可以放開映像檔倉庫的鎖了 */
+	if (cfg->image_lock_fd >= 0)
+		close(cfg->image_lock_fd);
+	if (ret < 0)
 		return MINIBOX_EXIT_FAILURE;
+	ret = MINIBOX_EXIT_FAILURE;
 	/* 從這裡開始，失敗都要走 out 清理 */
 
 	if (cfg->detach) {
@@ -637,15 +670,27 @@ int container_exec(const struct container_state *st, char **argv)
 	int fds[ARRAY_SIZE(exec_namespaces)];
 	int ret = MINIBOX_EXIT_FAILURE;
 	char hostname[HOST_NAME_MAX + 1];
+	struct image img;
 	size_t i;
 	pid_t pid;
 
 	for (i = 0; i < ARRAY_SIZE(fds); i++)
 		fds[i] = -1;
 
+	/*
+	 * 用映像檔建立的容器：exec 也用映像檔的環境變數和工作目錄。要在加入
+	 * mount namespace 之前讀，之後就看不到 host 上的映像檔倉庫了。
+	 */
+	memset(&img, 0, sizeof(img));
+	if (st->image[0] &&
+	    image_load_digest(geteuid() != 0, st->image, &img) < 0) {
+		log_error("cannot read the image of container %s", st->id);
+		return MINIBOX_EXIT_FAILURE;
+	}
+
 	/* 先加入容器的 cgroup：之後 fork 的行程和容器受同樣的資源限制 */
 	if (st->cgroup[0] && cgroup_join(st->cgroup, geteuid() != 0) < 0)
-		return MINIBOX_EXIT_FAILURE;
+		goto out;
 
 	/* 一次把 namespace 都開好：加入 mnt namespace 之後就看不到 host 的 /proc */
 	for (i = 0; i < ARRAY_SIZE(exec_namespaces); i++) {
@@ -689,8 +734,12 @@ int container_exec(const struct container_state *st, char **argv)
 			if (gethostname(hostname, sizeof(hostname)) < 0)
 				hostname[0] = '\0';
 			hostname[sizeof(hostname) - 1] = '\0';
-			if (setup_env(hostname) < 0)
+			if (setup_env(hostname, img.env) < 0)
 				_exit(MINIBOX_EXIT_FAILURE);
+		}
+		/* 工作目錄不在了（例如被容器刪掉）就留在 "/" */
+		if (img.workdir && chdir(img.workdir) < 0) {
+			/* 和 docker exec 不同，這裡不當成錯誤 */
 		}
 		/*
 		 * setns() 加入 user namespace 時會拿到裡面的全部 capability，
@@ -708,5 +757,6 @@ int container_exec(const struct container_state *st, char **argv)
 out:
 	for (i = 0; i < ARRAY_SIZE(fds); i++)
 		close_fd(&fds[i]);
+	image_free(&img);
 	return ret;
 }
