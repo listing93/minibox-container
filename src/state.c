@@ -151,11 +151,14 @@ int state_save(const struct container_state *st)
 		"id=%s\nname=%s\nstatus=%s\nexit_code=%d\ncreated=%lld\n"
 		"monitor=%d\nmonitor_start=%llu\npid=%d\npid_start=%llu\n"
 		"detached=%d\nautoremove=%d\nrootfs=%d\n"
+		"caps=%llx\nseccomp=%d\nno_new_privs=%d\n"
 		"ip=%s\ncgroup=%s\ncommand=%s\n",
 		st->id, st->name, status_names[st->status], st->exit_code,
 		st->created, (int)st->monitor, st->monitor_start,
 		(int)st->pid, st->pid_start, st->detached, st->autoremove,
-		st->rootfs, st->ip, st->cgroup, st->command);
+		st->rootfs, (unsigned long long)st->security.caps,
+		st->security.seccomp, st->security.no_new_privs, st->ip,
+		st->cgroup, st->command);
 
 	err = ferror(f);
 	if (fclose(f) != 0 || err) {
@@ -225,6 +228,12 @@ static int state_load(const char *dir, struct container_state *st)
 			st->autoremove = (value[0] == '1');
 		else if (strcmp(line, "rootfs") == 0)
 			st->rootfs = (value[0] == '1');
+		else if (strcmp(line, "caps") == 0)
+			st->security.caps = strtoull(value, NULL, 16);
+		else if (strcmp(line, "seccomp") == 0)
+			st->security.seccomp = (value[0] == '1');
+		else if (strcmp(line, "no_new_privs") == 0)
+			st->security.no_new_privs = (value[0] == '1');
 		else if (strcmp(line, "ip") == 0)
 			copy_str(st->ip, sizeof(st->ip), value);
 		else if (strcmp(line, "cgroup") == 0)

@@ -7,6 +7,8 @@
 #include <stddef.h>
 #include <sys/types.h>
 
+#include "security.h"
+
 /* 容器 ID 的長度（十六進位字元），和 docker 顯示的短 ID 一樣長。 */
 #define CONTAINER_ID_LEN 12
 
@@ -43,6 +45,7 @@ struct container_state {
 	bool detached;                   /* run -d：輸出寫進 log 檔，結束後保留紀錄 */
 	bool autoremove;                 /* run -d --rm：結束後自動刪除紀錄 */
 	bool rootfs;                     /* 有沒有 --rootfs（exec 要不要換環境變數） */
+	struct security_opts security;   /* exec 進去的行程也要套用同樣的限制 */
 	char ip[INET_ADDRSTRLEN];        /* bridge 模式的 IP，否則是空字串 */
 	char cgroup[PATH_MAX];           /* 容器的 cgroup，沒有資源限制時是空字串 */
 	char command[STATE_COMMAND_MAX]; /* 執行的指令 */
@@ -65,7 +68,7 @@ bool state_valid_name(const char *name);
 
 /*
  * 建立新容器的紀錄。呼叫前先填好 st 的 name、command、detached、autoremove、
- * rootfs；這個函式會產生 ID、建立目錄 <state>/containers/<id>，並以
+ * rootfs、security；這個函式會產生 ID、建立目錄 <state>/containers/<id>，並以
  * STATUS_CREATED 寫入紀錄，監控行程（monitor）是呼叫者自己。
  * 名稱已經被使用時失敗。
  */

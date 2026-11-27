@@ -39,6 +39,18 @@ $ ./build/minibox rm web
 web
 ```
 
+容器裡的 root 只保留必要的權限，危險的系統呼叫被 seccomp 擋下：
+
+```console
+$ ./build/minibox run --rootfs rootfs/alpine sh -c 'setpriv -d | tail -1; hostname evil; unshare -U sh; cat /proc/kcore | wc -c'
+Capability bounding set: chown,dac_override,fowner,fsetid,kill,setgid,setuid,setpcap,net_bind_service,net_raw,sys_chroot,mknod,audit_write,setfcap
+hostname: sethostname: Operation not permitted
+unshare: unshare(0x10000000): Operation not permitted
+0
+$ ./build/minibox run --rootfs rootfs/alpine --cap-drop ALL --cap-add NET_BIND_SERVICE setpriv -d | tail -1
+Capability bounding set: net_bind_service
+```
+
 ## 進度
 
 | 里程碑 | 功能 | 狀態 |
@@ -49,7 +61,8 @@ web
 | **M4** | 用 overlayfs 做 copy-on-write 根目錄與分層（`--layer`） | ✅ 完成 |
 | **M5** | 網路：network namespace、veth pair、bridge、NAT（自己實作 rtnetlink） | ✅ 完成 |
 | **M6** | 背景執行與 `ps` / `exec` / `logs` / `stop` / `rm` 子指令、容器狀態管理 | ✅ 完成 |
-| 加分 | seccomp、capabilities、從 registry 拉 OCI 映像檔 | ⏳ 下一步 |
+| 加分 | capabilities、seccomp、`/proc` 與裝置檔的保護 | ✅ 完成 |
+| 加分 | 從 registry 拉 OCI 映像檔 | ⏳ 下一步 |
 
 ## 編譯與執行
 
@@ -67,6 +80,7 @@ sudo ./build/minibox run -m 64m -c 0.5 -p 50 ...  # 限制記憶體、CPU、行�
 sudo ./build/minibox run -r rootfs/alpine --net bridge /bin/sh  # 有自己 IP、可以連外
 ./build/minibox run -d --name web -r rootfs/alpine sleep 1000  # 在背景執行
 ./build/minibox exec web /bin/sh                  # 進入執行中的容器
+./build/minibox run --cap-add NET_ADMIN ...       # 多保留一個 capability
 make test                                         # 執行整合測試
 ```
 
@@ -97,6 +111,9 @@ make test                                         # 執行整合測試
 | `-c`, `--cpus N` | CPU 上限，例如 `0.5` 代表半顆 CPU |
 | `-p`, `--pids N` | 容器內最多可以有幾個行程 |
 | `-N`, `--net MODE` | 網路模式：`none`（預設，只有 lo）、`host`（和 host 共用）、`bridge`（自己的 IP，經過 NAT 連外，需要 root） |
+| `--cap-add CAP` | 多保留一個預設會拿掉的 capability，例如 `NET_ADMIN`；`ALL` 代表全部 |
+| `--cap-drop CAP` | 再拿掉一個 capability；`ALL` 代表全部拿掉（兩者都可以重複指定或用逗號分隔） |
+| `--security-opt OPT` | `seccomp=unconfined`：不載入 seccomp 過濾器；`no-new-privileges`：setuid 程式拿不到額外權限 |
 
 ### rootless 模式的資源限制
 
@@ -154,6 +171,7 @@ waitpid()                                  sethostname()
                                            [--rootfs] 掛載 overlay（見 M4）
                                                       切換根目錄（見 M2）
                                            [否則] 重新掛載 /proc
+                                           限制 capability、載入 seccomp（見「安全性」）
                                            execvp(指令)
 ```
 
@@ -178,6 +196,7 @@ waitpid()                                  sethostname()
 ```
 mount(rootfs, rootfs, MS_BIND | MS_REC)   讓 rootfs 成為掛載點（pivot_root 的要求）
 mount proc  → rootfs/proc                 趁 host 的 /proc 還在時掛（rootless 的限制）
+                                          再把危險的檔案設成唯讀或蓋掉（見「安全性」）
 mount tmpfs → rootfs/dev                  再從 host bind 進 null、zero、tty 等裝置
 chdir(rootfs)
 pivot_root(".", ".")                      rootfs 變成新的 "/"，舊根疊在上面
@@ -335,6 +354,63 @@ read() 等待 ...                          建立紀錄、clone() 容器（見 M
   更新紀錄。`ps` 發現監控行程已經不在，就顯示 `dead`；`rm` 會收拾剩下的
   cgroup 目錄和 IP 分配紀錄。
 
+### 安全性：capabilities、seccomp 與 /proc 的保護
+
+namespace 讓容器「看不到」host，但容器裡的 root 原本擁有全部 41 個
+capability，root 模式下就是 host 真正的 root。這一步把它的權限收緊，
+做法和 Docker 的預設值相同：
+
+```
+容器的 PID 1（和 exec 進去的每個行程），在 execvp() 之前：
+
+1. prctl(PR_CAPBSET_DROP)   bounding set 只留 14 個：之後 exec 什麼程式都拿不回來
+   清空 ambient set
+2. [no-new-privileges]      prctl(PR_SET_NO_NEW_PRIVS)
+3. seccomp(過濾器)           沒有 no_new_privs 時需要 CAP_SYS_ADMIN，所以要趁還有
+4. capset()                 effective / permitted 也縮小，inheritable 清空
+5. execvp()                 過濾器不擋 capset、prctl、execve，3 到 5 步才做得到
+```
+
+- **為什麼一定要縮小 bounding set？** 只用 `capset()` 降低 effective set
+  沒有用：uid 0 一 `exec`，kernel 就把 permitted set 重新算成 bounding set
+  的全部。bounding set 只能減少、不能加回來，是真正的那道牆。
+  inheritable set 刻意清空：CVE-2022-24769 就是 Docker 把它設成預設值，讓
+  容器裡的一般使用者能透過有 file capability 的程式拿到權限。
+- **capabilities 擋不住的，交給 seccomp。** 建立 user namespace
+  （`unshare -U`）、`keyctl`、`io_uring` 都不需要任何 capability，卻是很多
+  kernel 提權漏洞的入口。seccomp 過濾器是一段 BPF 程式，kernel 處理每個
+  系統呼叫之前先執行它，看編號和參數決定放行、回傳 `EPERM` 或殺掉行程。
+  規則和 Docker 一樣跟著 capability 走：`--cap-add SYS_ADMIN` 時 `mount`、
+  `unshare` 才會放行。
+- **黑名單一定要檢查架構。** x86_64 的程式也能用 `int $0x80` 走 i386 的系統
+  呼叫入口，同一個編號在兩邊是不同的系統呼叫（`unshare` 在 x86_64 是 272，
+  在 i386 是 310）。只比對編號的話換個入口就繞過了，所以架構不對、或編號
+  帶有 x32 旗標的，一律殺掉（測試裡真的用 `int $0x80` 試過）。
+- **seccomp 只看得到暫存器。** `clone()` 的旗標在暫存器裡，所以可以只擋
+  「建立 namespace 的 clone」，一般的 `fork` 和 thread 不受影響。`clone3()`
+  的旗標放在記憶體裡的 struct，seccomp 讀不到，所以讓它回傳 `ENOSYS`
+  （「kernel 不支援」），glibc 就會自動改用舊的 `clone()`。Docker 也是這樣做。
+- **`exec` 要重新套用一次。** `setns()` 加入 user namespace 時會拿到裡面的
+  全部 capability，過濾器也只有容器自己的行程有。不重新套用，`exec` 就成了
+  繞過所有限制的後門。所以限制的設定存在狀態紀錄裡，`exec` 讀出來照樣套用。
+- **`/proc` 裡有些檔案只看 uid，不看 capability。** 例如寫入
+  `/proc/sysrq-trigger` 會讓 host 立刻重開機，`/proc/sys` 底下是整台機器的
+  kernel 參數。所以 `/proc/sys`、`/proc/sysrq-trigger` 等改成唯讀，
+  `/proc/kcore`（host 的記憶體）、`/proc/keys` 等用 `/dev/null` 或空的
+  tmpfs 蓋掉，清單和 Docker 相同。
+- **裝置檔。** root 模式下容器有 `CAP_MKNOD`，可以自己建一個 `/dev/sda`
+  直接讀 host 的硬碟。Docker 用 cgroup 的 device controller 擋；minibox
+  把 overlay 和 `/dev` 的 tmpfs 掛成 `nodev`，上面的裝置檔都打不開，從
+  host bind 進來的 `/dev/null` 等是各自獨立的掛載，照常可以用。
+- **測試直接發系統呼叫。** `tests/secprobe.c` 是一個小程式，直接用
+  `syscall()` 和內嵌組語呼叫 `keyctl`、`clone(CLONE_NEWUSER)`、`clone3`、
+  i386 的 `getpid` 等等，確認每一條規則都有效，而且 `--security-opt
+  seccomp=unconfined` 時同樣的呼叫會成功（證明擋下它的是 seccomp）。
+- **還沒做的。** 過濾器是黑名單（45 條規則），Docker 是白名單（只放行三百多個），
+  新 kernel 加了危險的系統呼叫要記得補；沒有 AppArmor / SELinux；不指定
+  `--rootfs` 時容器和 host 共用檔案系統，只適合示範 namespace。最安全的
+  用法是 rootless 模式：就算容器逃了出來，也只是一般使用者。
+
 ## 專案結構
 
 ```
@@ -342,7 +418,10 @@ src/main.c              命令列解析、run 與背景執行（run -d）
 src/commands.c          ps、exec、logs、stop、rm 子指令（M6）
 src/container.c         namespace、clone()、父子行程同步、exec（setns）
 src/state.c             容器的狀態紀錄、名稱與 ID 查詢（M6）
-src/rootfs.c            pivot_root、/proc、/dev（M2）
+src/security.c          exec 之前收緊權限的順序（安全性）
+src/caps.c              capabilities：bounding set、capset、名稱解析（安全性）
+src/seccomp.c           seccomp 的 BPF 過濾器（安全性）
+src/rootfs.c            pivot_root、/proc 與它的保護、/dev（M2）
 src/cgroup.c            cgroups v2 資源限制（M3）
 src/overlay.c           overlayfs 與分層（M4）
 src/network.c           網路模式、IP 分配、NAT、DNS（M5）
@@ -355,4 +434,6 @@ tests/test_m3.sh        M3 整合測試（rootless 模式會用 systemd-run）
 tests/test_m4.sh        M4 整合測試（需要先 make rootfs）
 tests/test_m5.sh        M5 整合測試（bridge 部分在 test_m5_bridge.sh）
 tests/test_m6.sh        M6 整合測試（需要先 make rootfs）
+tests/test_security.sh  capabilities、seccomp、/proc 保護的整合測試
+tests/secprobe.c        測試用：直接發出系統呼叫，檢查 seccomp 的規則
 ```

@@ -122,7 +122,12 @@ int overlay_create(const char *rootfs, const char *const *layers, int nlayers,
 
 int overlay_mount(const struct overlay *ov)
 {
-	if (mount("overlay", ov->merged, "overlay", 0, ov->options) < 0) {
+	/*
+	 * MS_NODEV：容器在自己的檔案系統上建出來的裝置檔（root 模式下有
+	 * CAP_MKNOD）打不開，不能用來直接存取 host 的硬碟。見 rootfs.c。
+	 */
+	if (mount("overlay", ov->merged, "overlay", MS_NODEV,
+		  ov->options) < 0) {
 		log_errno("mount overlay on %s", ov->merged);
 		if (errno == EPERM || errno == EINVAL)
 			log_error("hint: rootless overlayfs needs Linux 5.11 or "

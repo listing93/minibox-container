@@ -20,6 +20,8 @@
  *   waitpid()                                [--rootfs] 掛載 overlay（overlay.c）
  *        |                                              切換根目錄（rootfs.c）
  *        |                                   [否則] 重新掛載 /proc
+ *        |                                   限制 capability、載入 seccomp
+ *        |                                   （security.c）
  *        |                                   [-d] 輸出改寫到 log 檔
  *        ^                                   execvp(指令)
  *        +------------ 結束狀態 -------------+
@@ -37,6 +39,7 @@
 #include "network.h"
 #include "overlay.h"
 #include "rootfs.h"
+#include "security.h"
 #include "util.h"
 
 #include <arpa/inet.h>
@@ -201,6 +204,10 @@ static int child_main(struct child_args *args)
 		return MINIBOX_EXIT_FAILURE;
 
 	if (cfg->rootfs && setup_env(cfg->hostname) < 0)
+		return MINIBOX_EXIT_FAILURE;
+
+	/* 最後一步：拿掉不需要的權限。在這之後就不能再 mount 或 sethostname 了 */
+	if (security_apply(&cfg->security) < 0)
 		return MINIBOX_EXIT_FAILURE;
 
 	/*
@@ -431,6 +438,7 @@ int container_run(const struct container_config *cfg)
 	st.detached = cfg->detach;
 	st.autoremove = cfg->autoremove;
 	st.rootfs = (cfg->rootfs != NULL);
+	st.security = cfg->security;
 	if (state_create(cfg->rootless, &st) < 0)
 		return MINIBOX_EXIT_FAILURE;
 	/* 從這裡開始，失敗都要走 out 清理 */
@@ -684,6 +692,13 @@ int container_exec(const struct container_state *st, char **argv)
 			if (setup_env(hostname) < 0)
 				_exit(MINIBOX_EXIT_FAILURE);
 		}
+		/*
+		 * setns() 加入 user namespace 時會拿到裡面的全部 capability，
+		 * 過濾器也只有容器自己的行程有。不重新套用的話，exec 就成了
+		 * 繞過所有限制的後門。
+		 */
+		if (security_apply(&st->security) < 0)
+			_exit(MINIBOX_EXIT_FAILURE);
 		execvp(argv[0], argv);
 		log_errno("exec \"%s\"", argv[0]);
 		_exit((errno == ENOENT) ? 127 : 126);

@@ -68,8 +68,9 @@ check "PID 1 從容器內被 'kill -9' 也不會死" "survived" \
 	"$("$BIN" run sh -c 'kill -9 $$; echo survived')"
 
 echo "Mount namespace"
+# 容器預設不能 mount（capabilities 和 seccomp 都會擋），這裡要明確允許
 check "容器內掛載的 tmpfs，容器內看得到" "$marker" \
-	"$("$BIN" run sh -c "mount -t tmpfs none /mnt && touch /mnt/$marker && ls /mnt")"
+	"$("$BIN" run --cap-add SYS_ADMIN sh -c "mount -t tmpfs none /mnt && touch /mnt/$marker && ls /mnt")"
 check "容器內掛載的 tmpfs，host 看不到" "no" \
 	"$([ -e "/mnt/$marker" ] && echo yes || echo no)"
 check "host 的 /proc 沒有被動到" "$host_init" "$(cat /proc/1/comm)"
