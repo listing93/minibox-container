@@ -3,7 +3,8 @@
  *
  * 用法：
  *   minibox run [--hostname NAME] [--rootfs DIR [--layer DIR]...]
- *               [--memory SIZE] [--cpus N] [--pids N] <command> [args...]
+ *               [--memory SIZE] [--cpus N] [--pids N]
+ *               [--net none|host|bridge] <command> [args...]
  */
 #include "container.h"
 #include "util.h"
@@ -39,6 +40,10 @@ static void usage(FILE *out)
 		" (swap disabled)\n"
 		"  -c, --cpus N          CPU limit, e.g. 0.5 for half a CPU\n"
 		"  -p, --pids N          maximum number of processes\n"
+		"  -N, --net MODE        network: none (default, loopback only),\n"
+		"                        host (share the host network) or\n"
+		"                        bridge (own IP on " NET_BRIDGE_NAME
+		" with NAT, root only)\n"
 		"  -h, --help            show this help\n"
 		"\n"
 		"With --rootfs, the container writes to a temporary overlayfs\n"
@@ -153,6 +158,7 @@ static int cmd_run(int argc, char **argv)
 		{ "memory",   required_argument, NULL, 'm' },
 		{ "cpus",     required_argument, NULL, 'c' },
 		{ "pids",     required_argument, NULL, 'p' },
+		{ "net",      required_argument, NULL, 'N' },
 		{ "help",     no_argument,       NULL, 'h' },
 		{ NULL, 0, NULL, 0 },
 	};
@@ -166,7 +172,7 @@ static int cmd_run(int argc, char **argv)
 
 	/* 開頭的 "+"：遇到第一個非選項參數就停止解析，
 	 * 所以 `minibox run ls -l` 裡的 "-l" 是給 ls 的，不是給 minibox。 */
-	while ((opt = getopt_long(argc, argv, "+n:r:l:m:c:p:h", long_opts,
+	while ((opt = getopt_long(argc, argv, "+n:r:l:m:c:p:N:h", long_opts,
 				  NULL)) != -1) {
 		switch (opt) {
 		case 'n':
@@ -201,6 +207,13 @@ static int cmd_run(int argc, char **argv)
 			if (parse_positive(optarg, &cfg.limits.pids_max) < 0) {
 				log_error("invalid --pids \"%s\" "
 					  "(must be a positive integer)", optarg);
+				return 2;
+			}
+			break;
+		case 'N':
+			if (network_parse_mode(optarg, &cfg.net_mode) < 0) {
+				log_error("invalid --net \"%s\" "
+					  "(none, host or bridge)", optarg);
 				return 2;
 			}
 			break;

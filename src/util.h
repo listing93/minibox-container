@@ -1,6 +1,7 @@
 #ifndef MINIBOX_UTIL_H
 #define MINIBOX_UTIL_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <sys/types.h>
 
@@ -38,5 +39,12 @@ int mkdir_p(const char *path, mode_t mode);
  * 全部刪除成功回傳 0，否則回傳 -1。
  */
 int remove_tree(const char *path);
+
+/*
+ * 執行外部指令並等它結束。不經過 shell，所以參數不會被 shell 解讀。
+ * quiet 為 true 時丟掉它的 stdout / stderr。
+ * 回傳指令的結束碼；指令不存在回傳 127；無法執行回傳 -1。
+ */
+int run_command(const char *const argv[], bool quiet);
 
 #endif /* MINIBOX_UTIL_H */

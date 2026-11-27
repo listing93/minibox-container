@@ -11,8 +11,10 @@
  *                                            prctl(PR_SET_PDEATHSIG)
  *   [rootless] 寫入 uid_map / gid_map        read() 阻塞等待 ...
  *   [有限制] 移進 cgroup（cgroup.c）
+ *   [bridge] 建立 veth 接上 bridge（network.c）
  *   寫 1 個 byte 到 pipe ----------------->  ... read() 返回：開始！
  *   忽略 SIGINT / SIGQUIT                    sethostname()
+ *        |                                   設定自己的網路（lo、eth0）
  *   waitpid()                                把 "/" 設成 private
  *        |                                   [--rootfs] 掛載 overlay（overlay.c）
  *        |                                              切換根目錄（rootfs.c）
@@ -24,6 +26,7 @@
  * （或掛掉），子行程的 read() 會讀到 EOF，子行程就直接結束，什麼都不執行。
  */
 #include "container.h"
+#include "network.h"
 #include "overlay.h"
 #include "rootfs.h"
 #include "util.h"
@@ -52,6 +55,7 @@
 struct child_args {
 	const struct container_config *cfg;
 	const struct overlay *overlay; /* 有 --rootfs 時才有，否則是 NULL */
+	const struct network *net;     /* 網路設定（父行程已經準備好） */
 	int sync_fd[2]; /* [0]：讀取端（子行程用），[1]：寫入端（父行程用） */
 };
 
@@ -157,7 +161,15 @@ static int child_main(void *arg)
 		return MINIBOX_EXIT_FAILURE;
 	}
 
+	/* 在自己的 network namespace 裡設定 lo、eth0、IP 和路由 */
+	if (network_setup_container(args->net) < 0)
+		return MINIBOX_EXIT_FAILURE;
+
 	if (setup_mounts(args) < 0)
+		return MINIBOX_EXIT_FAILURE;
+
+	/* 已經切換到容器的根目錄：寫入容器自己的 /etc/hosts 和 resolv.conf */
+	if (args->overlay && network_write_etc(args->net, cfg->hostname) < 0)
 		return MINIBOX_EXIT_FAILURE;
 
 	if (cfg->rootfs && setup_env(cfg) < 0)
@@ -253,16 +265,19 @@ int container_run(const struct container_config *cfg)
 	struct child_args args = { .cfg = cfg, .sync_fd = { -1, -1 } };
 	int flags = CLONE_NEWUTS | CLONE_NEWPID | CLONE_NEWNS | SIGCHLD;
 	bool use_cgroup = cgroup_limits_enabled(&cfg->limits);
-	bool cgroup_attached = false;
+	bool cgroup_attached = false, net_prepared = false;
 	char cg_parent[PATH_MAX], cg_path[PATH_MAX];
 	char id[CONTAINER_ID_LEN + 1];
 	struct overlay overlay;
+	struct network net;
 	int clone_errno, ret = MINIBOX_EXIT_FAILURE;
 	void *stack;
 	pid_t pid = -1;
 
 	if (cfg->rootless)
 		flags |= CLONE_NEWUSER;
+	if (cfg->net_mode != NET_HOST)
+		flags |= CLONE_NEWNET;
 
 	if (random_id(id, CONTAINER_ID_LEN) < 0) {
 		log_errno("generate container id");
@@ -276,6 +291,12 @@ int container_run(const struct container_config *cfg)
 			return MINIBOX_EXIT_FAILURE;
 		args.overlay = &overlay;
 	}
+
+	/* host 端的網路準備（bridge 模式：bridge、NAT、分配 IP） */
+	if (network_prepare(&net, cfg->net_mode, cfg->rootless, id) < 0)
+		goto out;
+	net_prepared = true;
+	args.net = &net;
 
 	/* 在 clone() 之前準備好 cgroup 的父目錄（rootless 時會移動 minibox 自己）。 */
 	if (use_cgroup &&
@@ -324,6 +345,10 @@ int container_run(const struct container_config *cfg)
 		cgroup_attached = true;
 	}
 
+	/* 子行程的 network namespace 已經存在，把 veth 的一端放進去 */
+	if (network_attach(&net, pid) < 0)
+		goto abort_child;
+
 	/* 設定完成：放行子行程。 */
 	if (write(args.sync_fd[1], "1", 1) != 1) {
 		log_errno("write sync pipe");
@@ -346,6 +371,8 @@ out:
 	close_fd(&args.sync_fd[1]);
 	if (cgroup_attached)
 		cgroup_destroy(cg_path);
+	if (net_prepared)
+		network_release(&net);
 	if (args.overlay)
 		overlay_destroy(args.overlay);
 	return ret;

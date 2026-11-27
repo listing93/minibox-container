@@ -24,8 +24,8 @@ PID   USER     TIME  COMMAND
 | **M2** | 獨立的根檔案系統（`pivot_root` 切換到 Alpine）、最小 `/dev` | ✅ 完成 |
 | **M3** | 用 cgroups v2 限制資源（記憶體、CPU、行程數），支援 rootless | ✅ 完成 |
 | **M4** | 用 overlayfs 做 copy-on-write 根目錄與分層（`--layer`） | ✅ 完成 |
-| M5 | 網路：network namespace、veth pair、bridge、NAT | ⏳ 下一步 |
-| M6 | `run` / `ps` / `exec` / `stop` 子指令與容器狀態管理 | |
+| **M5** | 網路：network namespace、veth pair、bridge、NAT（自己實作 rtnetlink） | ✅ 完成 |
+| M6 | `run` / `ps` / `exec` / `stop` 子指令與容器狀態管理 | ⏳ 下一步 |
 | 加分 | seccomp、capabilities、從 registry 拉 OCI 映像檔 | |
 
 ## 編譯與執行
@@ -41,6 +41,7 @@ make rootfs                                       # 下載 Alpine 到 rootfs/alp
 ./build/minibox run /bin/sh                       # 不指定 rootfs：沿用 host 的檔案系統
 sudo ./build/minibox run ...                      # root 模式；不加 sudo 就是 rootless 模式
 sudo ./build/minibox run -m 64m -c 0.5 -p 50 ...  # 限制記憶體、CPU、行程數
+sudo ./build/minibox run -r rootfs/alpine --net bridge /bin/sh  # 有自己 IP、可以連外
 make test                                         # 執行整合測試
 ```
 
@@ -54,6 +55,7 @@ make test                                         # 執行整合測試
 | `-m`, `--memory SIZE` | 記憶體上限，例如 `64m`、`1g`（同時禁用 swap） |
 | `-c`, `--cpus N` | CPU 上限，例如 `0.5` 代表半顆 CPU |
 | `-p`, `--pids N` | 容器內最多可以有幾個行程 |
+| `-N`, `--net MODE` | 網路模式：`none`（預設，只有 lo）、`host`（和 host 共用）、`bridge`（自己的 IP，經過 NAT 連外，需要 root） |
 
 ### rootless 模式的資源限制
 
@@ -97,8 +99,10 @@ clone(CLONE_NEWUTS | CLONE_NEWPID
                                            prctl(PR_SET_PDEATHSIG, SIGKILL)
 [rootless] 寫入 uid_map / gid_map          read(pipe) 阻塞等待
 [有限制] 移進 cgroup（見 M3）
+[bridge] 建立 veth 接上 bridge（見 M5）
 write(pipe) ──────────────────────────────► 繼續執行
 waitpid()                                  sethostname()
+                                           設定自己的網路（見 M5）
                                            mount("/", MS_REC | MS_PRIVATE)
                                            [--rootfs] 掛載 overlay（見 M4）
                                                       切換根目錄（見 M2）
@@ -199,6 +203,43 @@ upper/     可寫入層：每個容器一份，容器結束就刪除
   `upper`，同時執行的容器互不影響；不管正常結束、失敗或指令找不到，
   都會刪掉暫存目錄。
 
+### M5：網路
+
+| 模式 | 說明 |
+|---|---|
+| `none`（預設） | 自己的 network namespace，只有啟用的 `lo`，完全連不出去 |
+| `host` | 不建立 network namespace，和 host 共用網路與 DNS 設定 |
+| `bridge` | 和 Docker 預設的網路一樣，需要 root |
+
+```
+容器 A  eth0 10.200.0.2 ─┐ veth pair
+容器 B  eth0 10.200.0.3 ─┼──── minibox0 bridge (10.200.0.1) ── IP 轉送 + NAT ── 外部網路
+                         ┘
+```
+
+- **自己實作 rtnetlink。** 建立 bridge、veth pair、設定 IP 和路由，都是
+  直接透過 netlink socket 送訊息給 kernel（`src/netlink.c`），也就是
+  `ip` 指令底層做的事，不依賴任何外部函式庫。只有 NAT 規則是呼叫
+  `iptables` 指令設定。
+- **一次建好 veth 的兩端。** 建立 veth pair 時，直接把另一端放進容器的
+  network namespace 並命名成 `eth0`。host 端由父行程接上 bridge，容器端的
+  IP、路由由子行程在自己的 namespace 裡設定，兩邊用同一條同步 pipe 協調。
+- **IP 分配不會撞號。** 每個分配出去的 IP 是 `<state>/network/leases/` 裡的
+  一個檔案，用 `O_EXCL` 建立，兩個容器同時啟動也不會拿到同一個 IP。
+  minibox 被 `kill -9` 來不及釋放時，下次會發現持有者的 PID 不在了，把
+  IP 收回來。
+- **DNS 的陷阱。** Ubuntu 的 `/etc/resolv.conf` 指向 `127.0.0.53`
+  （systemd-resolved），但在容器自己的 network namespace 裡 `127.0.0.53`
+  是容器自己。所以 bridge 模式改用 systemd-resolved 背後真正的 DNS
+  伺服器，寫進容器的 `/etc/resolv.conf`，並在 `/etc/hosts` 加上容器的
+  hostname。
+- **用完就清掉，設定可以重複使用。** 容器的 network namespace 消失時，
+  veth 會跟著消失，minibox 再釋放 IP。bridge、NAT 規則和 IP 轉送會保留給
+  之後的容器使用；iptables 規則會先檢查，不會重複加。
+- **沒有 root 也能測。** `unshare --user --map-root-user --net` 會建立一個
+  有自己網路的沙盒，裡面的使用者可以建立 bridge 和 NAT 規則，但不會動到
+  真正的 host。rootless 模式下 `make test` 會自動在沙盒裡測 bridge 模式。
+
 ## 專案結構
 
 ```
@@ -207,10 +248,14 @@ src/container.c         namespace、clone()、父子行程同步
 src/rootfs.c            pivot_root、/proc、/dev（M2）
 src/cgroup.c            cgroups v2 資源限制（M3）
 src/overlay.c           overlayfs 與分層（M4）
+src/network.c           網路模式、IP 分配、NAT、DNS（M5）
+src/netlink.c           rtnetlink：bridge、veth、IP、路由（M5）
+src/state.c             狀態目錄的位置
 src/util.c              錯誤訊息、檔案與目錄的小工具函式
 scripts/get-rootfs.sh   下載並驗證 Alpine minirootfs
 tests/test_m1.sh        M1 整合測試
 tests/test_m2.sh        M2 整合測試（需要先 make rootfs）
 tests/test_m3.sh        M3 整合測試（rootless 模式會用 systemd-run）
 tests/test_m4.sh        M4 整合測試（需要先 make rootfs）
+tests/test_m5.sh        M5 整合測試（bridge 部分在 test_m5_bridge.sh）
 ```
