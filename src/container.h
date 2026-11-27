@@ -8,6 +8,7 @@
 
 struct container_config {
 	const char *hostname; /* 新 UTS namespace 裡的 hostname */
+	const char *rootfs;   /* 容器的根目錄（絕對路徑）；NULL 表示沿用 host 的 */
 	char **argv;          /* 要執行的指令，以 NULL 結尾 */
 	bool rootless;        /* 是否額外建立 user namespace（非 root 模式） */
 };

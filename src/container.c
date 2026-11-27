@@ -12,7 +12,9 @@
  *   [rootless] 寫入 uid_map / gid_map        read() 阻塞等待 ...
  *   寫 1 個 byte 到 pipe ----------------->  ... read() 返回：開始！
  *   忽略 SIGINT / SIGQUIT                    sethostname()
- *   waitpid()                                把 "/" 設成 private，掛載 /proc
+ *   waitpid()                                把 "/" 設成 private
+ *        |                                   [--rootfs] 切換根目錄（rootfs.c）
+ *        |                                   [否則] 重新掛載 /proc
  *        ^                                   execvp(指令)
  *        +------------ 結束狀態 -------------+
  *
@@ -20,6 +22,7 @@
  * （或掛掉），子行程的 read() 會讀到 EOF，子行程就直接結束，什麼都不執行。
  */
 #include "container.h"
+#include "rootfs.h"
 #include "util.h"
 
 #include <errno.h>
@@ -27,6 +30,7 @@
 #include <sched.h>
 #include <signal.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
@@ -36,6 +40,10 @@
 #include <unistd.h>
 
 #define CHILD_STACK_SIZE (1024 * 1024)
+
+/* 使用獨立 rootfs 時容器內的 PATH（和 docker 的預設值相同）。 */
+#define CONTAINER_PATH \
+	"/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
 struct child_args {
 	const struct container_config *cfg;
@@ -61,7 +69,7 @@ static int wait_for_parent(int fd)
 	return (n == 1) ? 0 : -1;
 }
 
-static int setup_mounts(void)
+static int setup_mounts(const struct container_config *cfg)
 {
 	/*
 	 * systemd 把 "/" 掛載成 MS_SHARED，掛載事件會在 namespace 之間傳播。
@@ -73,7 +81,12 @@ static int setup_mounts(void)
 		return -1;
 	}
 
+	/* 有指定 rootfs：切換到獨立的根檔案系統（M2）。 */
+	if (cfg->rootfs)
+		return rootfs_enter(cfg->rootfs);
+
 	/*
+	 * 沒有 rootfs：沿用 host 的檔案系統，只換掉 /proc（M1）。
 	 * /proc 顯示的是「掛載它的行程」所在的 PID namespace，所以重新掛一個
 	 * procfs，`ps` 這類工具就只看得到容器裡的行程。
 	 * 旗標要和 host 的 /proc 一致（rootless 模式下這是必要條件）。
@@ -81,6 +94,30 @@ static int setup_mounts(void)
 	if (mount("proc", "/proc", "proc",
 		  MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL) < 0) {
 		log_errno("child: mount /proc");
+		return -1;
+	}
+	return 0;
+}
+
+/*
+ * 使用獨立 rootfs 時，host 的環境變數（例如 PATH 裡的 /snap/bin）在容器裡
+ * 沒有意義，所以換成一組乾淨的預設值，做法和 docker 類似。只保留 TERM，
+ * 讓 vi、clear 這類程式知道終端機的類型。
+ */
+static int setup_env(const struct container_config *cfg)
+{
+	const char *term = getenv("TERM");
+	char *term_copy = term ? strdup(term) : NULL;
+
+	if (clearenv() != 0) {
+		log_error("child: clearenv failed");
+		return -1;
+	}
+	if (setenv("PATH", CONTAINER_PATH, 1) < 0 ||
+	    setenv("HOME", "/root", 1) < 0 ||
+	    setenv("HOSTNAME", cfg->hostname, 1) < 0 ||
+	    (term_copy && setenv("TERM", term_copy, 1) < 0)) {
+		log_errno("child: setenv");
 		return -1;
 	}
 	return 0;
@@ -109,7 +146,10 @@ static int child_main(void *arg)
 		return MINIBOX_EXIT_FAILURE;
 	}
 
-	if (setup_mounts() < 0)
+	if (setup_mounts(cfg) < 0)
+		return MINIBOX_EXIT_FAILURE;
+
+	if (cfg->rootfs && setup_env(cfg) < 0)
 		return MINIBOX_EXIT_FAILURE;
 
 	execvp(cfg->argv[0], cfg->argv);

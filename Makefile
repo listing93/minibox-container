@@ -8,12 +8,13 @@ LDFLAGS ?=
 SRC_DIR   := src
 BUILD_DIR := build
 BIN       := $(BUILD_DIR)/minibox
+ROOTFS    := rootfs/alpine
 
 SRCS := $(wildcard $(SRC_DIR)/*.c)
 OBJS := $(patsubst $(SRC_DIR)/%.c,$(BUILD_DIR)/%.o,$(SRCS))
 DEPS := $(OBJS:.o=.d)
 
-.PHONY: all clean test
+.PHONY: all clean test rootfs
 
 all: $(BIN)
 
@@ -28,6 +29,11 @@ $(BUILD_DIR):
 
 test: $(BIN)
 	bash tests/test_m1.sh $(BIN)
+	bash tests/test_m2.sh $(BIN) $(ROOTFS)
+
+# 下載 Alpine minirootfs 給 --rootfs 使用（已存在就略過）
+rootfs:
+	bash scripts/get-rootfs.sh $(ROOTFS)
 
 clean:
 	rm -rf $(BUILD_DIR)
